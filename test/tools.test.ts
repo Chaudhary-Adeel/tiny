@@ -132,3 +132,69 @@ test("too much output: a big source file comes back as its outline, other output
   writeFileSync(join(root, "notes.txt"), long);
   assert.match(tooBig(root, "cat notes.txt", long)!, /\[The middle was cut/); // no code inside: a plain cut
 });
+
+test("edit: a snippet with wrong indentation or trailing spaces still applies once, re-indented to the file", async () => {
+  const root = tempDir("edit-loose");
+  writeFileSync(join(root, "f.py"), "def f():\n    if x:\n        return 1\n    return 2\n");
+  const ctx = { root, gate: scriptedGate("deny").gate };
+  const r = await edit.run({ path: "f.py", old_text: "if x:  \n    return 1\n", new_text: "if x:\n    return 3\n" }, ctx);
+  assert.match(r, /Matched ignoring whitespace/);
+  assert.equal(readFileSync(join(root, "f.py"), "utf8"), "def f():\n    if x:\n        return 3\n    return 2\n");
+  writeFileSync(join(root, "g.txt"), "  a\nb\n    a\n");
+  assert.match(await edit.run({ path: "g.txt", old_text: "a", new_text: "c" }, ctx), /matches 2 places/);
+  // A miss points at the closest lines instead of sending the model back to cat the file.
+  writeFileSync(join(root, "h.js"), "const total = price * qty;\nconsole.log(total);\n");
+  assert.match(await edit.run({ path: "h.js", old_text: "const totl = price * qty;", new_text: "x" }, ctx), /Closest lines in the file:\n\s+1  const total = price \* qty;/);
+  process.env.TINY_OFF = "fuzzy";
+  try {
+    assert.match(await edit.run({ path: "f.py", old_text: "if x:  \n    return 3\n", new_text: "y" }, ctx), /not found/);
+  } finally {
+    delete process.env.TINY_OFF;
+  }
+});
+
+test("edit: refuses a change that breaks the syntax (JSON, TypeScript, JavaScript), but not in a file already broken", async () => {
+  const root = tempDir("edit-syntax");
+  const ctx = { root, gate: scriptedGate("deny").gate };
+  writeFileSync(join(root, "p.json"), '{ "a": 1 }\n');
+  assert.match(await edit.run({ path: "p.json", old_text: '"a": 1', new_text: '"a": 1,' }, ctx), /not applied: this edit would break the syntax/);
+  assert.equal(readFileSync(join(root, "p.json"), "utf8"), '{ "a": 1 }\n');
+  writeFileSync(join(root, "m.ts"), "export const n: number = 1;\n");
+  assert.match(await edit.run({ path: "m.ts", old_text: "= 1;", new_text: "= ;" }, ctx), /would break the syntax/);
+  assert.match(await edit.run({ path: "m.ts", old_text: "= 1;", new_text: "= 2;" }, ctx), /Edited/);
+  writeFileSync(join(root, "j.js"), "function f() {\n  return 1;\n}\n");
+  assert.match(await edit.run({ path: "j.js", old_text: "}\n", new_text: "" }, ctx), /would break the syntax/);
+  assert.match(await edit.run({ path: "new.json", old_text: "", new_text: "{ oops" }, ctx), /was not created/);
+  writeFileSync(join(root, "broken.json"), "{ oops, \n");
+  assert.match(await edit.run({ path: "broken.json", old_text: "oops,", new_text: "oops" }, ctx), /Edited/); // fixing step by step is allowed
+});
+
+test("bash: long output is saved whole; the agent can read that file without a permission", async () => {
+  const root = tempDir("bash-outfile");
+  const ctx = { root, gate: scriptedGate("deny").gate };
+  const r = await bash.run({ command: "seq 1 20000" }, ctx);
+  const file = /Full output: (\S+)/.exec(r)?.[1];
+  assert.ok(file, r.slice(-300));
+  assert.equal(readFileSync(file, "utf8").split("\n").length, 20000);
+  assert.match(await bash.run({ command: `grep -c 5 ${file}` }, ctx), /^\d+\n\[exit 0\]$/); // deny mode, still allowed
+});
+
+test("bash: background jobs return at once and write a log that ends with the exit code", async () => {
+  const root = tempDir("bash-bg");
+  const ctx = { root, gate: scriptedGate("deny").gate };
+  const t = Date.now();
+  const r = await bash.run({ command: "echo hi; sleep 1; echo bye", background: true }, ctx);
+  assert.ok(Date.now() - t < 1000, `took ${Date.now() - t}ms`);
+  const log = /Log: (\S+)/.exec(r)![1];
+  for (let i = 0; i < 50 && !/\[exit/.test(readFileSync(log, "utf8")); i++) await new Promise((d) => setTimeout(d, 100));
+  assert.match(readFileSync(log, "utf8"), /hi\nbye\n\n\[exit 0\]/);
+  assert.match(await bash.run({ command: "sudo whoami", background: true }, ctx), /Permission denied/); // the gate still applies
+});
+
+test("edit: a CRLF file takes a snippet sent with plain newlines and keeps its CRLF", async () => {
+  const root = tempDir("edit-crlf");
+  writeFileSync(join(root, "w.ts"), "const a = 1;\r\nconst b = 2;\r\n");
+  const r = await edit.run({ path: "w.ts", old_text: "const a = 1;\nconst b = 2;\n", new_text: "const a = 1;\nconst b = 3;\n" }, { root, gate: scriptedGate("deny").gate });
+  assert.match(r, /Edited/);
+  assert.equal(readFileSync(join(root, "w.ts"), "utf8"), "const a = 1;\r\nconst b = 3;\r\n");
+});

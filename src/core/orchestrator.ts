@@ -11,7 +11,7 @@ import type OpenAI from "openai";
 import { boardSummary, release, type Who } from "../memory/board.ts";
 import { analyzeCommand, stripComments } from "../safety/analyze.ts";
 import type { Gate } from "../safety/permissions.ts";
-import { addNote, memoryContext, writeStatus } from "../memory/notes.ts";
+import { addNote, memoryContext, projectRules, writeStatus } from "../memory/notes.ts";
 import { projectDir, projectDirPath } from "../paths.ts";
 import { bash } from "../tools/bash.ts";
 import { WORKER_TOOLS, type Tool, type ToolCtx } from "../tools/index.ts";
@@ -204,7 +204,7 @@ async function worker(task: string, ctx: ToolCtx, deps: OrchestratorDeps, activi
 const whoFor = (s: Step): Who => ({ pid: process.pid, agent: s.key ?? s.id, goal: s.goal });
 
 function taskFor(s: Step, root: string, feedback = ""): string {
-  const memory = [memoryContext(root), boardSummary(root, whoFor(s))].filter(Boolean).join("\n\n");
+  const memory = [projectRules(root), memoryContext(root), boardSummary(root, whoFor(s))].filter(Boolean).join("\n\n");
   return [
     `Task (step ${s.id}): ${s.goal}`,
     s.check ? `Done when this command exits 0: ${s.check}` : "Done when the goal is met; verify it yourself with a command.",

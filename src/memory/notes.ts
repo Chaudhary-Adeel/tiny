@@ -4,8 +4,8 @@
 //   notes/INDEX.md one line per note, rebuilt by the harness (no write conflicts between parallel agents)
 // Agents see STATUS + INDEX (small); they read a full note with `tiny notes <name>` only when needed.
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { projectDir } from "../paths.ts";
+import { dirname, join } from "node:path";
+import { off, projectDir } from "../paths.ts";
 
 const MAX_CONTEXT = 3000; // chars of STATUS + INDEX given to an agent
 
@@ -60,4 +60,23 @@ export function memoryContext(root: string): string {
   if (!status && !index) return "";
   const text = [status && `Last plan status:\n${status}`, index && `Project notes (read one with: tiny notes <name>):\n${index}`].filter(Boolean).join("\n\n");
   return text.length > MAX_CONTEXT ? text.slice(0, MAX_CONTEXT) + "\n…" : text;
+}
+
+const MAX_RULES = 4000; // chars of AGENTS.md: project rules matter, but a huge file must not eat a small context
+
+// The project's own instructions for agents (AGENTS.md, the cross-tool convention; CLAUDE.md as a fallback): the nearest
+// file from the project folder up to its git root. Goes into the first task message, not the system prompt, so the
+// cached prefix stays the same for every project.
+export function projectRules(root: string): string {
+  if (off("rules")) return "";
+  for (let dir = root; ; dir = dirname(dir)) {
+    for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+      const file = join(dir, name);
+      if (!existsSync(file)) continue;
+      const text = readFileSync(file, "utf8").trim();
+      if (!text) continue;
+      return `Project instructions (${dir === root ? name : file}):\n${text.length > MAX_RULES ? text.slice(0, MAX_RULES) + "\n…" : text}`;
+    }
+    if (existsSync(join(dir, ".git")) || dirname(dir) === dir) return "";
+  }
 }

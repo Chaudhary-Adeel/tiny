@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import type OpenAI from "openai";
 import type { Config } from "../config.ts";
 import { boardSummary } from "../memory/board.ts";
-import { memoryContext } from "../memory/notes.ts";
+import { memoryContext, projectRules } from "../memory/notes.ts";
 import { isInside, toNative } from "../safety/analyze.ts";
 import type { Gate } from "../safety/permissions.ts";
 import { WORKER_TOOLS } from "../tools/index.ts";
@@ -45,7 +45,8 @@ export async function runTurn(o: {
   const who = { pid: process.pid, agent: "main", ...(cfg.orchestrate && { ownProcess: false as const }) };
   // Every task starts with the board: who else is changing what right now (it changes between turns).
   const board = boardSummary(session.root, who);
-  addTask(session, o.task, [memoryContext(session.root), board].filter(Boolean).join("\n\n"));
+  const first = !session.messages.some((m) => m.role === "user"); // rules once per conversation, like the notes
+  addTask(session, o.task, [first && projectRules(session.root), memoryContext(session.root), board].filter(Boolean).join("\n\n"));
   const tools = cfg.orchestrate
     ? [...WORKER_TOOLS, createRunPlan({ client: o.client, model: o.model, main: session, maxIterations: cfg.maxIterations, compactAt: cfg.compactAt, emit: o.onEvent, inbox: o.inbox, background: o.background })]
     : WORKER_TOOLS;

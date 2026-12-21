@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { appendFileSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { extract } from "../codemap/index.ts";
+import { off, outDir } from "../paths.ts";
 import { analyzeCommand, stripComments, toNative } from "../safety/analyze.ts";
 import { denialMessage } from "../safety/permissions.ts";
 import { SHELL } from "./shell.ts";
-import { truncate, type Tool } from "./types.ts";
+import { truncate, type Tool, type ToolCtx } from "./types.ts";
 
 const sq = (p: string) => `'${p.replace(/'/g, SHELL.name === "bash" ? `'\\''` : "''")}'`; // quote for the shell, even o'neil
 const CLI = sq(fileURLToPath(new URL("../cli.ts", import.meta.url)));
@@ -27,12 +28,13 @@ export const bash: Tool = {
     type: "function",
     function: {
       name: "bash",
-      description: `Run a ${SHELL.name} command in the project folder; returns stdout+stderr and the exit code. Also: tiny map [path], tiny find <name>, tiny notes [name], tiny note "<title>" <text>, tiny browse <url> [--fill sel=value] [--click sel] [--wait ms|sel] [--shot file.png]. Do not edit files with it: use edit.`,
+      description: `Run a ${SHELL.name} command in the project folder; returns stdout+stderr and the exit code. Also: tiny map [path], tiny find <name>, tiny notes [name], tiny note "<title>" <text>, tiny browse <url> [--fill sel=value] [--click sel] [--wait ms|sel] [--shot file.png]. Do not edit files with it: use edit. Servers, watchers and builds that may outlast the timeout: background true.`,
       parameters: {
         type: "object",
         properties: {
           command: { type: "string", description: "The command to run" },
           timeout_sec: { type: "number", description: "Default 60, max 600" },
+          background: { type: "boolean", description: "Start it and return at once with a log file to check later" },
         },
         required: ["command"],
       },
@@ -46,17 +48,63 @@ export const bash: Tool = {
     const decision = await ctx.gate.check(req);
     if (!decision.allowed) return denialMessage(req, decision);
 
+    if (args.background === true || args.background === "true") return startJob(command, ctx);
     const timeout = Math.min(Math.max(1, Number(args.timeout_sec) || 60), 600) * 1000;
-    const { out, status } = await exec(SHIM + command, ctx.root, timeout, ctx.signal, ctx.who, ctx.memoryRoot);
+    const { out, status } = await exec(SHIM + command, ctx.root, timeout, ctx.signal, envFor(ctx));
 
     // Same command, same output, still in context? Send a one-line note instead of the text again.
     if (out.length >= DEDUP_MIN && ctx.seen) {
       if (ctx.seen.get(command) === out) return `Same output as your last run of this command; it is already in your context above.\n${status}`;
       ctx.seen.set(command, out);
     }
-    return `${tooBig(ctx.root, command, out) ?? truncate(out || "(no output)")}\n${status}`;
+    const save = off("outfile") ? undefined : () => saveOutput(ctx.root, out);
+    return `${tooBig(ctx.root, command, out, save) ?? truncate(out || "(no output)")}\n${status}`;
   },
 };
+
+const envFor = (ctx: ToolCtx) => ({
+  ...process.env, TINY_ROOT: ctx.root, TINY_WHO: ctx.who ? JSON.stringify(ctx.who) : "", ...(ctx.memoryRoot && { TINY_MEMORY_ROOT: ctx.memoryRoot }),
+});
+
+const KEEP_FILES = 20; // saved outputs per project; older ones go
+
+// The whole output, for grep and sed -n, so a slow command never has to run twice to see its middle.
+function saveOutput(root: string, out: string): string {
+  const dir = outDir(root);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${Date.now()}.txt`);
+  writeFileSync(file, out);
+  const old = readdirSync(dir).filter((f) => /^\d+\.txt$/.test(f)).sort().slice(0, -KEEP_FILES);
+  for (const f of old) rmSync(join(dir, f), { force: true });
+  return file;
+}
+
+// Background jobs: output goes to a log, the call returns at once. They end with tiny (exit, Ctrl+C): a dev server
+// started for a check should not outlive the session.
+const jobs = new Set<number>();
+process.once("exit", () => jobs.forEach((pid) => killTree(pid)));
+
+function startJob(command: string, ctx: ToolCtx): string {
+  const dir = outDir(ctx.root);
+  mkdirSync(dir, { recursive: true });
+  const log = join(dir, `job-${Date.now()}.log`);
+  const fd = openSync(log, "a");
+  const child = spawn(SHELL.file, SHELL.args(SHIM + command), {
+    cwd: ctx.root, windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", fd, fd], env: envFor(ctx),
+  });
+  closeSync(fd);
+  const end = (s: string) => {
+    if (child.pid) jobs.delete(child.pid);
+    appendFileSync(log, `\n[${s}]\n`);
+  };
+  child.on("error", (e) => end(`failed to start: ${e.message}`));
+  child.on("exit", (code, sig) => end(sig ? `killed: ${sig}` : `exit ${code}`));
+  if (!child.pid) return `Error: could not start the command.`;
+  jobs.add(child.pid);
+  child.unref();
+  const stop = process.platform === "win32" ? `taskkill /pid ${child.pid} /T /F` : `kill -- -${child.pid}`;
+  return `Started in the background (pid ${child.pid}). Log: ${log}\nCheck it when you need the result: tail -n 20 ${sq(log)} (it ends with [exit N] when done). Do not poll with sleep. Stop it: ${stop}`;
+}
 
 const LIMIT = 8000; // chars of output the model gets (truncate's default)
 const unquote = (s: string) => s.replace(/^["']|["']$/g, "");
@@ -66,7 +114,7 @@ const unquote = (s: string) => s.replace(/^["']|["']$/g, "");
  * becomes its outline (where everything is, by line), anything else keeps head and tail plus how to narrow it.
  * Whatever the model chose to run, it ends up on the cheap path.
  */
-export function tooBig(root: string, command: string, out: string): string | null {
+export function tooBig(root: string, command: string, out: string, save?: () => string): string | null {
   if (out.length <= LIMIT) return null;
   const c = stripComments(command).trim();
   const read = /^(?:cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*)?(?:cat(?:\s+-n)?|type|Get-Content)\s+("[^"]+"|'[^']+'|[^\s|;&<>]+)$/.exec(c);
@@ -96,19 +144,20 @@ export function tooBig(root: string, command: string, out: string): string | nul
     : /^(find|ls|tree|dir|Get-ChildItem)$/.test(head)
       ? "Listing too long: tiny map [path] shows the code with line numbers; or narrow the listing."
       : "The middle was cut: narrow the output (grep, head, tail, sed -n 'a,bp') rather than running it again.";
-  return `${truncate(out, LIMIT)}\n[${hint}]`;
+  const file = save?.();
+  return `${truncate(out, LIMIT)}\n[${hint}${file ? ` Full output: ${file} (grep or sed -n it; no need to run the command again).` : ""}]`;
 }
 
 const KEEP = 200_000; // chars of output held in memory: the first and the last KEEP, the middle is dropped
 
 // Runs the command and always comes back: on timeout or Esc the whole process tree is killed and we return
 // at once, without waiting for grandchildren (`find /`, dev servers) that may still hold the output pipes.
-function exec(script: string, cwd: string, timeout: number, signal?: AbortSignal, who?: unknown, memoryRoot?: string): Promise<{ out: string; status: string }> {
+function exec(script: string, cwd: string, timeout: number, signal: AbortSignal | undefined, env: NodeJS.ProcessEnv): Promise<{ out: string; status: string }> {
   return new Promise((done) => {
     // stdin closed: a command that waits for input (an editor, "Ok to proceed?") fails fast instead of hanging.
     const child = spawn(SHELL.file, SHELL.args(script), {
       cwd, windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, TINY_ROOT: cwd, TINY_WHO: who ? JSON.stringify(who) : "", ...(memoryRoot && { TINY_MEMORY_ROOT: memoryRoot }) },
+      env,
     });
     child.stdout.setEncoding("utf8"); // decode across chunk boundaries: no split multi-byte characters
     child.stderr.setEncoding("utf8");

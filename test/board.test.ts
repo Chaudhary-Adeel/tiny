@@ -94,3 +94,18 @@ test("the notes index lists the newest notes first, so a cut index keeps them", 
   addNote(root, "s2: a goal\nwith a newline", "body");
   assert.match(noteIndex(root), /s2-a-goal-with-a-newline \(\d{4}-\d\d-\d\d\): s2: a goal with a newline — body/);
 });
+
+test("project rules: the nearest AGENTS.md (or CLAUDE.md) up to the git root, capped", async () => {
+  const { projectRules } = await import("../src/memory/notes.ts");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const repo = tempDir("rules");
+  mkdirSync(join(repo, ".git"));
+  mkdirSync(join(repo, "pkg", "a"), { recursive: true });
+  assert.equal(projectRules(join(repo, "pkg", "a")), "");
+  writeFileSync(join(repo, "CLAUDE.md"), "Use pnpm.");
+  assert.match(projectRules(join(repo, "pkg", "a")), /CLAUDE\.md\):\nUse pnpm\./);
+  writeFileSync(join(repo, "pkg", "AGENTS.md"), "Run `npm test` before you finish.\n" + "x".repeat(5000));
+  const rules = projectRules(join(repo, "pkg", "a"));
+  assert.match(rules, /^Project instructions \(.*AGENTS\.md\):\nRun `npm test`/);
+  assert.ok(rules.length < 4200);
+});

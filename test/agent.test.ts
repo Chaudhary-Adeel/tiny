@@ -351,3 +351,27 @@ test("edits that flip a file back and forth do not count as progress: the stuck 
   });
   assert.match((events.at(-1) as any).text, /^Stuck/);
 });
+
+test("done gate: after its own checked change the main agent confirms each part of the task, once", async () => {
+  const small = { calls: [{ name: "edit", args: { path: "s.txt", old_text: "", new_text: "x\n" } }] };
+  const check = { calls: [{ name: "bash", args: { command: "node --version" } }] };
+  const { events, done } = await run([small, check, { text: "Wrote s.txt." }, { text: "s.txt: done, node ran." }]);
+  assert.equal(events.filter((e) => e.type === "notice" && /confirm each part/.test(e.text)).length, 1);
+  assert.equal(done.text, "Wrote s.txt.\n\ns.txt: done, node ran.");
+  const looked = await run([check, { text: "Node is installed." }]); // no change: nothing to confirm
+  assert.equal(looked.events.some((e) => e.type === "notice" && /confirm each part/.test(e.text)), false);
+  process.env.TINY_OFF = "done";
+  try {
+    const off = await run([small, check, { text: "Wrote s.txt." }]);
+    assert.equal(off.done.text, "Wrote s.txt.");
+  } finally {
+    delete process.env.TINY_OFF;
+  }
+});
+
+test("a background start is not a check: the verify gate still asks", async () => {
+  const write = { calls: [{ name: "edit", args: { path: "w.txt", old_text: "", new_text: "x" } }] };
+  const bg = { calls: [{ name: "bash", args: { command: "echo serving", background: true } }] };
+  const { events } = await run([write, bg, { text: "done" }]);
+  assert.equal(events.filter((e) => e.type === "notice" && /not verified/.test(e.text)).length, 1);
+});

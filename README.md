@@ -67,7 +67,8 @@ Built-in providers: `ollama`, `lmstudio` (no key), `openrouter`, `openai`, `anth
 | Mechanism | Where | What it does |
 |---|---|---|
 | Two tools only | `tools/` | `bash` and `edit`. A smaller schema per request, fewer choices for the model. |
-| Exact-match edit | `tools/edit.ts` | Replace a snippet that must match once. No sed or heredoc mistakes. |
+| Exact-match edit | `tools/edit.ts` | Replace a snippet that must match once. No sed or heredoc mistakes. A snippet with wrong indentation, trailing spaces or plain newlines in a CRLF file still applies if it matches one place with whitespace ignored (re-indented to the file); a miss shows the closest lines, so the model does not read the file again. |
+| Syntax check on edit | `tools/syntax.ts` | An edit that breaks the syntax of a JSON, TypeScript, JavaScript or Python file is refused with the parse error (unless the file was already broken). TypeScript is parsed in process by Node; nothing to install. |
 | Verify gate | `core/agent.ts` | Changed files but ran nothing since? The agent is sent back once to check its work. Reading files back (`cat`, `grep`, `git diff`) does not count as a check. |
 | Trim pass | `core/agent.ts` | After a checked change of 10+ lines, the agent is sent back once to review its own diff and cut what the task does not need; a trim that edits is checked again. Its report is kept. |
 | Change ledger | `core/agent.ts` | Every turn ends with the files it touched: +/− lines for edits, and files bash created or changed (stray test files included). |
@@ -75,6 +76,8 @@ Built-in providers: `ollama`, `lmstudio` (no key), `openrouter`, `openai`, `anth
 | JSON repair | `core/agent.ts` | Fixes code fences and trailing commas in tool arguments. |
 | Long runs | `core/agent.ts`, `core/session.ts` | No step limit by default (`maxIterations` in the config sets one; 0 is none). Rate limits, 5xx and network errors wait and retry with backoff (up to ~4 min). Past 1.5x `compactAt` the oldest messages are dropped, with a note to the agent. Stuck check: 40 steps in a row without a changed file get a nudge to change approach, 80 stop the agent as "stuck" (a subagent's stop is a failed step the orchestrator can replan). |
 | Input | `ui/editor.ts` | Multi-line: Alt+Enter, Ctrl+J or `\` then Enter add a line; pasted text keeps its newlines. Alt+V (Ctrl+V where the terminal passes it) saves the clipboard image to `.tiny-paste/` and puts its path in the task, which sends it to the model. |
+| Done gate | `core/agent.ts` | Before the main agent finishes a change it made itself, it is asked once to name, for each part of the task, the output that shows it is done. With a trim pass, in the same round trip. |
+| Project instructions | `memory/notes.ts` | The nearest `AGENTS.md` (or `CLAUDE.md`), up to the git root, goes into the first task message (max 4,000 chars), not the system prompt: the cached prefix stays the same. |
 | Working rules | `core/prompt.ts` | Think first, simplicity, surgical changes, verify, reuse before writing. |
 
 ## Agents: an orchestrator and subagents
@@ -136,6 +139,11 @@ Name an image file in a task (`the layout in shot.png is broken`) and it goes to
 screenshots from `tiny browse --shot`. Only files inside the project, up to 5 MB (png, jpg, gif, webp). A model without
 vision rejects them once; the harness then continues with text only.
 
+## Turning helpers off
+
+For evals: `TINY_OFF=fuzzy,syntax,done,outfile,rules` turns those helpers off, so each one can be measured against
+the same tasks.
+
 ## Grammar-constrained repair
 
 If a tool call's JSON is malformed, the same turn is requested again with that tool forced (`tool_choice`).
@@ -189,7 +197,8 @@ is `host.docker.internal` from inside: `tiny connect host http://host.docker.int
 | Static system prompt and tool list, append-only history | Same prefix every request, so provider prompt caches and local KV caches hit. The footer shows the cached share. |
 | The cheapest lookup for the question | The prompt maps questions to tools: `tiny map` for layout, `tiny find` for a symbol, `grep` for exact text and non-code files, `sed -n` for a known range, git for state. Map and find come from a cached symbol index. |
 | Output dedup | Re-running a command with identical output returns one line instead of the text again. |
-| Big output degrades to the cheap view | Over 8,000 chars, `cat` of a whole source file returns its outline (every function with its line) and the first lines, with how to read a range: a big file costs about a fifth. Other long output keeps its start and end (where errors are) plus a hint to narrow it: `grep -l`, `--include`, `tiny find` or `tiny map`. |
+| Big output degrades to the cheap view | Over 8,000 chars, `cat` of a whole source file returns its outline (every function with its line) and the first lines, with how to read a range: a big file costs about a fifth. Other long output keeps its start and end (where errors are) plus a hint to narrow it: `grep -l`, `--include`, `tiny find` or `tiny map`. The whole output is saved (last 20, outside the project) and its path given, so the agent greps it instead of running a slow command again. |
+| Background commands | `bash` with `background: true` starts servers, watchers and long builds and returns at once with a log file that ends with `[exit N]`; jobs end with tiny. A start is not a check for the verify gate. |
 | Compaction | Past `compactAt` (default 90,000 tokens, using the server's own count when it reports one), old tool output, the long arguments of old calls (an edit's snippets), long old replies, reasoning and images become short stubs; the words of a task stay. Call/result pairs and the last 6 results stay intact: one cache miss, then stable again. If the server still says the context is full, the harness compacts everything older and retries the step once. |
 | Two-tool schema | Less schema text sent with every request. |
 | Reasoning sent back | Providers that return `reasoning_content` (DeepSeek thinking mode, vLLM reasoning parsers) get it back on later turns, as DeepSeek requires with tools. Compaction shortens old reasoning; if a provider refuses that, the harness restores it whole and stops shortening. `npm run check:reasoning -- <provider:model>` tests a provider live. |

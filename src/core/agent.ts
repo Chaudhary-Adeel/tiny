@@ -9,7 +9,8 @@ import { stripComments, toNative } from "../safety/analyze.ts";
 import { release, updatesFor, type Who } from "../memory/board.ts";
 import type { Gate } from "../safety/permissions.ts";
 import type { Tool, ToolCtx } from "../tools/index.ts";
-import { TRIM_NUDGE, VERIFY_NUDGE } from "./prompt.ts";
+import { off } from "../paths.ts";
+import { DONE_NUDGE, TRIM_NUDGE, VERIFY_NUDGE } from "./prompt.ts";
 import { compact, dropImages, estimate, restoreReasoning, trimOldest, withImages, type Session, type Usage } from "./session.ts";
 
 export type Change = { path: string; added: number; removed: number; via?: "bash" }; // via bash: line counts unknown
@@ -58,7 +59,7 @@ export function parseArgs(raw: string): Record<string, unknown> | string {
 export async function runAgent(o: AgentOpts): Promise<void> {
   const { session } = o;
   const ledger = new Map<string, Change>(); // rule 3: every file this turn touched, shown to the user at the end
-  const state: LoopState = { unverified: false, added: 0, nudged: false, report: "", trimmed: false, forcedRepair: false, overflowRetried: false, outages: 0, stalled: 0, nudgedAt: 0, tried: new Set(), states: new Set(), recent: [] };
+  const state: LoopState = { unverified: false, added: 0, nudged: false, report: "", trimmed: false, doneAsked: false, ownEdits: false, forcedRepair: false, overflowRetried: false, outages: 0, stalled: 0, nudgedAt: 0, tried: new Set(), states: new Set(), recent: [] };
   const ctx: ToolCtx = {
     root: session.root,
     gate: o.gate,
@@ -71,6 +72,7 @@ export async function runAgent(o: AgentOpts): Promise<void> {
       ledger.set(path, { path, added: c.added + added, removed: c.removed + removed });
       if (!verified) { // subagent steps ran their own checks and trims
         state.unverified = true;
+        state.ownEdits = true;
         if (!NOT_CODE.test(path)) state.added += added; // docs, config and lockfiles have no dead code to trim
       }
       state.stalled = 0; // progress
@@ -191,12 +193,16 @@ export async function runAgent(o: AgentOpts): Promise<void> {
       }
       // Checked and working: one pass over its own diff to cut what the task does not need.
       // Small changes skip it: a one-line fix has nothing to cut, and the pass costs a round trip.
-      if (state.added >= TRIM_MIN_LINES && !state.unverified && !state.trimmed) {
-        state.trimmed = true;
-        state.report = text; // the report others read (step summary, handoff note); the trim reply only adds to it
-        state.nudged = false; // a trim that edits must be checked again
-        session.messages.push({ role: "user", content: TRIM_NUDGE });
-        o.onEvent({ type: "notice", text: "Checked: asked the agent to review its diff and cut what is not needed." });
+      // The main agent also checks its change against the task (done gate); with a trim, in the same round trip.
+      const trim = state.added >= TRIM_MIN_LINES && !state.trimmed;
+      const done = !state.doneAsked && state.ownEdits && (o.who?.agent ?? "main") === "main" && !off("done");
+      if (!state.unverified && (trim || done)) {
+        state.trimmed ||= trim;
+        state.doneAsked ||= done;
+        state.report ||= text; // the report others read (step summary, handoff note); the later replies only add to it
+        state.nudged = false; // a reply that edits must be checked again
+        session.messages.push({ role: "user", content: [trim && TRIM_NUDGE, done && DONE_NUDGE].filter(Boolean).join("\n\n") });
+        o.onEvent({ type: "notice", text: trim ? "Checked: asked the agent to review its diff and cut what is not needed." : "Checked: asked the agent to confirm each part of the task is done." });
         continue;
       }
       return finish(state.report ? `${state.report}\n\n${text}` : text, "model", iter);
@@ -294,7 +300,7 @@ const STALL_STOP = 80;
 const TRIM_MIN_LINES = 10;
 const NOT_CODE = /\.(md|mdx|txt|rst|json|lock|ya?ml|toml|csv|svg|ini)$/i;
 
-type LoopState = { unverified: boolean; added: number; nudged: boolean; report: string; trimmed: boolean; forcedRepair: boolean; overflowRetried: boolean; outages: number; stalled: number; nudgedAt: number; tried: Set<string>; states: Set<string>; recent: string[] };
+type LoopState = { unverified: boolean; added: number; nudged: boolean; report: string; trimmed: boolean; doneAsked: boolean; ownEdits: boolean; forcedRepair: boolean; overflowRetried: boolean; outages: number; stalled: number; nudgedAt: number; tried: Set<string>; states: Set<string>; recent: string[] };
 
 // Failures that pass by themselves: HTTP 408/409/425/429/5xx (not a spent quota), dropped connections, timeouts.
 // Judged by status when there is one: a number inside a 400 message ("exceeds 500 tokens") is no outage.
@@ -350,7 +356,8 @@ async function runTool(o: AgentOpts, ctx: ToolCtx, c: Call, state: LoopState): P
     // Only running something (a test, a build, the program) verifies; reading the file back does not.
     // It may also have changed files (npm install, a generator): other calls can give new answers now,
     // only its own back-to-back repeats still count.
-    if (tool.def.function.name === "bash" && !result.startsWith("Permission denied") && !onlyLooks(String(args.command ?? ""))) {
+    // A background start has not finished yet, so it checks nothing.
+    if (tool.def.function.name === "bash" && !result.startsWith("Permission denied") && !args.background && !onlyLooks(String(args.command ?? ""))) {
       state.unverified = false;
       // A command that succeeds and that it has not run since the last progress may have written files (install,
       // generator, formatter). Repeating commands, or failing ones, is what a stuck agent does.

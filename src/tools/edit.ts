@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { claim, record } from "../memory/board.ts";
 import { outsideReasons, toNative } from "../safety/analyze.ts";
+import { off } from "../paths.ts";
 import { denialMessage } from "../safety/permissions.ts";
+import { syntaxError } from "./syntax.ts";
 import type { Tool } from "./types.ts";
 
 // "a\nb\n" is 2 lines, not 3.
@@ -45,6 +47,8 @@ export const edit: Tool = {
 
     if (oldText === "") {
       if (existsSync(full)) return `Error: ${shown} already exists. To change it, pass the exact old_text to replace.`;
+      const broken = off("syntax") ? null : syntaxError(newText, full);
+      if (broken) return `Error: ${shown} was not created: its content has a syntax error.\n${broken}\nFix new_text and try again.`;
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, newText);
       ctx.recordChange?.(shown, lineCount(newText), 0);
@@ -55,13 +59,71 @@ export const edit: Tool = {
 
     const text = readFileSync(full, "utf8");
     const count = text.split(oldText).length - 1;
-    if (count === 0) return `Error: old_text not found in ${shown}. Read the file again (cat -n) and copy the snippet exactly, including whitespace.`;
     if (count > 1) return `Error: old_text matches ${count} places in ${shown}. Include more surrounding lines so it matches once.`;
+    let next: string;
+    let note = "";
+    if (count === 1) next = text.replace(oldText, () => newText); // a function: no $& patterns in newText
+    else {
+      const loose = off("fuzzy") ? null : looseMatch(text, oldText, newText);
+      if (loose && "places" in loose) return `Error: old_text matches ${loose.places} places in ${shown} when whitespace is ignored. Include more surrounding lines so it matches once.`;
+      if (!loose) return `Error: old_text not found in ${shown}.${closest(text, oldText)} Copy the snippet exactly from the file.`;
+      next = loose.text;
+      note = " Matched ignoring whitespace; indentation follows the file.";
+    }
 
-    writeFileSync(full, text.replace(oldText, () => newText)); // a function: no $& patterns in newText
+    const broken = off("syntax") ? null : syntaxError(next, full);
+    if (broken && !syntaxError(text, full)) return `Error: not applied: this edit would break the syntax of ${shown}.\n${broken}\nFix new_text and try again.`;
+    writeFileSync(full, next);
     const [added, removed] = [lineCount(newText), lineCount(oldText)];
     ctx.recordChange?.(shown, added, removed);
     if (ctx.who) record(board, ctx.who, "edit", `${shown} +${added} −${removed}`);
-    return `Edited ${shown} (+${added} −${removed} lines).`;
+    return `Edited ${shown} (+${added} −${removed} lines).${note}`;
   },
 };
+
+const indentOf = (l: string) => /^\s*/.exec(l)![0];
+
+// Weak models copy a snippet with the wrong indentation or trailing spaces. Match whole lines, first ignoring
+// trailing whitespace, then all surrounding whitespace; apply only a single match, re-indented to the file.
+// CRLF files (Windows) match a snippet sent with plain newlines, and keep their CRLF.
+export function looseMatch(text: string, oldText: string, newText: string): { text: string } | { places: number } | null {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  const want = oldText.replace(/\r?\n$/, "").split(/\r?\n/);
+  if (want.every((l) => !l.trim())) return null;
+  for (const norm of [(l: string) => l.trimEnd(), (l: string) => l.trim()]) {
+    const hits: number[] = [];
+    for (let i = 0; i + want.length <= lines.length; i++) if (want.every((w, j) => norm(w) === norm(lines[i + j]))) hits.push(i);
+    if (hits.length > 1) return { places: hits.length };
+    if (!hits.length) continue;
+    const i = hits[0];
+    const first = want.findIndex((l) => l.trim());
+    const [from, to] = [indentOf(want[first]), indentOf(lines[i + first])];
+    const repl = (oldText.endsWith("\n") ? newText.replace(/\r?\n$/, "") : newText).split(/\r?\n/) // the window has no final newline
+      .map((l) => (from !== to && l.trim() && l.startsWith(from) ? to + l.slice(from.length) : l)).join(eol);
+    return { text: [...lines.slice(0, i), repl, ...lines.slice(i + want.length)].join(eol) };
+  }
+  return null;
+}
+
+// On a miss, show where the snippet most likely is, so the model fixes it without reading the file again.
+function closest(text: string, oldText: string): string {
+  const target = oldText.split("\n").find((l) => l.trim())?.trim() ?? "";
+  if (target.length < 4) return "";
+  const grams = (s: string) => new Set(Array.from({ length: Math.max(0, s.length - 1) }, (_, i) => s.slice(i, i + 2)));
+  const t = grams(target);
+  const lines = text.split("\n");
+  let best = -1;
+  let score = 0;
+  lines.forEach((l, i) => {
+    const g = grams(l.trim());
+    if (!g.size) return;
+    let shared = 0;
+    for (const x of g) if (t.has(x)) shared++;
+    const s = (2 * shared) / (g.size + t.size); // Dice coefficient on character pairs
+    if (s > score) [score, best] = [s, i];
+  });
+  if (score < 0.5) return " Read the file again (cat -n or sed -n).";
+  const span = lines.slice(best, best + Math.min(oldText.split("\n").length, 8));
+  return ` Closest lines in the file:\n${span.map((l, j) => `${String(best + j + 1).padStart(5)}  ${l}`).join("\n")}\n`;
+}

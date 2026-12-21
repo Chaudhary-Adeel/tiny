@@ -2,6 +2,7 @@
 // shortcut: this reads the command text, it does not sandbox the process. A command can still hide its target
 // (variables, generated paths, symlinks). For untrusted work, run tiny inside a container or VM.
 import { isAbsolute, relative, resolve } from "node:path";
+import { outDir } from "../paths.ts";
 
 export type ReasonKind = "outside" | "danger" | "opaque";
 export type Reason = { kind: ReasonKind; detail: string; key: string }; // key: what an "always allow" remembers
@@ -65,7 +66,7 @@ export function pathsIn(command: string): string[] {
 
 export function outsideReasons(root: string, paths: string[]): Reason[] {
   return paths
-    .filter((p) => !ALWAYS_OK.has(p.toLowerCase()))
+    .filter((p) => !ALWAYS_OK.has(p.toLowerCase()) && !(isAbsolute(toNative(p)) && isInside(outDir(root), p)))
     .filter((p) => /[~$%]/.test(p[0] ?? "") || /\$\{?(HOME|USERPROFILE)|%\w+%/i.test(p) || !isInside(root, p))
     .map((p) => {
       const full = /^[~$%]/.test(p) ? p : resolve(root, toNative(p));
