@@ -8,7 +8,9 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { join } from "node:path";
 import { projectDir } from "../paths.ts";
 
-export type Who = { pid: number; agent: string; goal?: string; ownProcess?: false }; // ownProcess false: ignore agents of this process (an orchestrator and its own subagents)
+// ownProcess false: ignore every agent of this process (an orchestrator and its own subagents, tiny run).
+// team: ignore only this process's agents of the same team (one task of the app and its subagents; other tasks are news).
+export type Who = { pid: number; agent: string; goal?: string; ownProcess?: false; team?: string };
 type Claim = Who & { path: string; since: number };
 type Entry = { t: number; pid: number; agent: string; goal?: string; kind: "edit" | "msg"; text: string };
 
@@ -22,9 +24,11 @@ const dir = (root: string, sub = "") => {
   return d;
 };
 const key = (path: string) => createHash("sha1").update(path.replace(/\\/g, "/").toLowerCase()).digest("hex").slice(0, 16);
-const same = (a: Who, b: Who) => a.pid === b.pid && a.agent === b.agent;
-const mine = (e: Who, who: Who) => same(e, who) || (who.ownProcess === false && e.pid === who.pid);
-const name = (w: Who) => `${w.agent}${w.pid === process.pid ? "" : ` (session ${w.pid})`}${w.goal ? ` · ${w.goal.slice(0, 60)}` : ""}`;
+const same = (a: Who, b: Who) => a.pid === b.pid && a.agent === b.agent && a.team === b.team; // each app task has its own "main"
+const mine = (e: Who, who: Who) =>
+  same(e, who) || (e.pid === who.pid && (who.ownProcess === false || (who.team !== undefined && e.team === who.team)));
+const name = (w: Who) =>
+  `${w.agent}${w.team && w.agent === "main" ? ` of task ${w.team}` : ""}${w.pid === process.pid ? "" : ` (session ${w.pid})`}${w.goal ? ` · ${w.goal.slice(0, 60)}` : ""}`;
 
 export function alive(pid: number): boolean {
   try {

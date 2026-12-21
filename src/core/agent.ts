@@ -183,6 +183,7 @@ export async function runAgent(o: AgentOpts): Promise<void> {
       }),
     });
 
+    if (!calls.length && o.signal?.aborted) return finish("Aborted.", "aborted", iter); // stopped mid-reply: not a finished answer
     if (!calls.length) {
       // rule 4: files changed and nothing ran since? Send it back once to verify.
       if (state.unverified && !state.nudged) {

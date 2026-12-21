@@ -150,6 +150,8 @@ export async function runAgent(o) {
                 tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args || "{}" } })),
             }),
         });
+        if (!calls.length && o.signal?.aborted)
+            return finish("Aborted.", "aborted", iter); // stopped mid-reply: not a finished answer
         if (!calls.length) {
             // rule 4: files changed and nothing ran since? Send it back once to verify.
             if (state.unverified && !state.nudged) {

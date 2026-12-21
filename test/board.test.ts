@@ -109,3 +109,20 @@ test("project rules: the nearest AGENTS.md (or CLAUDE.md) up to the git root, ca
   assert.match(rules, /^Project instructions \(.*AGENTS\.md\):\nRun `npm test`/);
   assert.ok(rules.length < 4200);
 });
+
+test("two tasks of the app (one process) block each other's files and hear each other; a task's own subagents are not news", () => {
+  const root = tempDir("board-tasks");
+  const t1 = { pid: process.pid, agent: "main", team: "t1" };
+  const t2 = { pid: process.pid, agent: "main", team: "t2" };
+  const t1sub = { pid: process.pid, agent: "t1/p1/s1", team: "t1", goal: "write the api" };
+  assert.equal(claim(root, "api.js", t1), null);
+  assert.match(String(claim(root, "api.js", t2)), /main of task t1/); // same pid, same agent name, other task
+  release(root, t1);
+  assert.equal(claim(root, "api.js", t2), null);
+  record(root, t1sub, "edit", "api.js +3 −0");
+  record(root, t2, "edit", "page.js +1 −0");
+  const forT1 = updatesFor(root, t1, 0);
+  assert.doesNotMatch(forT1, /api\.js/); // its own subagent
+  assert.match(forT1, /page\.js/); // the other task
+  assert.match(updatesFor(root, t2, 0), /api\.js/);
+});

@@ -5,7 +5,7 @@
 import { existsSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { isInside } from "../safety/analyze.ts";
+import { fileUrlPath, isInside } from "../safety/analyze.ts";
 import { truncate } from "../tools/types.ts";
 
 type Action = { kind: "fill" | "click" | "wait" | "shot" | "text"; arg: string };
@@ -93,6 +93,5 @@ export async function browse(root: string, argv: string[]): Promise<string> {
 // file:// only inside the project (any drive letter, Git Bash /c/ too); web URLs are fine.
 function allowedUrl(root: string, url: string): boolean {
   if (!url.startsWith("file:")) return true;
-  const p = decodeURIComponent(new URL(url).pathname).replace(/^\/([a-zA-Z]:)/, "$1");
-  return isInside(root, p);
+  return isInside(root, fileUrlPath(new URL(url).pathname));
 }

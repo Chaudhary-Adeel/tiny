@@ -25,6 +25,8 @@ export function toNative(p) {
     const m = process.platform === "win32" && /^\/([a-zA-Z])(\/|$)(.*)$/.exec(p);
     return m ? `${m[1]}:/${m[3]}` : p;
 }
+// The path of a file:// URL. "/C:/x" is the drive path C:/x only on Windows; elsewhere it is the folder /C:.
+export const fileUrlPath = (pathname) => process.platform === "win32" ? decodeURIComponent(pathname).replace(/^\/([a-zA-Z]:)/, "$1") : decodeURIComponent(pathname);
 export function isInside(root, p) {
     const rel = relative(root, resolve(root, toNative(p)));
     return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
@@ -42,7 +44,7 @@ export function pathsIn(command) {
     for (const w of words) {
         const file = /^file:\/\/(?:localhost)?(\/.*)$/i.exec(w);
         if (file)
-            out.push(decodeURIComponent(file[1]).replace(/^\/([a-zA-Z]:)/, "$1"));
+            out.push(fileUrlPath(file[1]));
         else if (/^[a-z][\w+.-]*:\/\//i.test(w))
             continue; // web URL
         else if (/^-[A-Za-z]+./.test(w) && !w.startsWith("--")) {

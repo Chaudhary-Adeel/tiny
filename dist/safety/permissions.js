@@ -5,7 +5,7 @@ export const MODES = ["ask", "auto", "deny"];
  * deny - refuse anything that would need a prompt (headless default: nobody is there to answer)
  */
 export function createGate(opts) {
-    const session = new Set(); // reason keys the user said "always" to
+    const session = opts.granted ?? new Set(); // reason keys the user said "always" to
     return {
         grants: () => [...session],
         async check(req) {
