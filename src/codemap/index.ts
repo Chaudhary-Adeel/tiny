@@ -2,7 +2,7 @@
 // Lets the agent see the shape of the code without reading whole files: the biggest token saver for coding.
 // shortcut: line regexes, not a parser; nested or multi-line declarations can be missed. Upgrade to tree-sitter if needed.
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, relative } from "node:path";
 import { projectDir } from "../paths.ts";
 
@@ -67,14 +67,20 @@ export function listFiles(root: string): string[] {
 
 const cache = new Map<string, Index>(); // in-memory copy per project root
 
-// Refresh only files whose mtime or size changed; save if anything did.
-export function loadIndex(root: string): Index {
+// Refresh only files whose mtime or size changed; save if anything did. With a prefix (tiny map src/api) only the
+// files under it are checked: on a big project the rest is taken from the cache as it is.
+export function loadIndex(root: string, prefix = ""): Index {
   const file = join(projectDir(root), "codemap.json");
   let index: Index = cache.get(root) ?? (existsSync(file) ? safeParse(readFileSync(file, "utf8")) : {});
   const next: Index = {};
   let dirty = false;
+  const under = (rel: string) => !prefix || rel === prefix || rel.startsWith(prefix + "/");
   for (const rel of listFiles(root)) {
     if (!SOURCE.has(extname(rel).toLowerCase())) continue;
+    if (!under(rel)) {
+      if (index[rel]) next[rel] = index[rel];
+      continue;
+    }
     let st;
     try {
       st = statSync(join(root, rel));
@@ -91,9 +97,21 @@ export function loadIndex(root: string): Index {
     next[rel] = { mtime: st.mtimeMs, size: st.size, lines: text.split("\n").length, syms: extract(text) };
     dirty = true;
   }
-  if (dirty || Object.keys(index).length !== Object.keys(next).length) writeFileSync(file, JSON.stringify(next));
+  if (dirty || Object.keys(index).length !== Object.keys(next).length) save(file, next);
   cache.set(root, next);
   return next;
+}
+
+// Several agents run tiny map at the same time. Written in place, a reader could catch half a file, take it for broken
+// and index the whole project again. A rename swaps the whole file at once.
+function save(file: string, index: Index): void {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(index));
+    renameSync(tmp, file);
+  } catch {
+    rmSync(tmp, { force: true }); // shortcut: a cache that is not saved is rebuilt next time, never fatal
+  }
 }
 
 function safeParse(s: string): Index {
@@ -102,6 +120,21 @@ function safeParse(s: string): Index {
   } catch {
     return {}; // a broken cache is rebuilt, never fatal
   }
+}
+
+// Files that differ from the last commit: modified, deleted, staged or new (not ignored). Paths relative to root.
+// null without git. git keeps a cache of file states, so this costs about the same on 100 files as on 100,000.
+export function changedFilesAsync(root: string): Promise<string[] | null> {
+  const run = (args: string[]) =>
+    new Promise<string[] | null>((done) =>
+      execFile("git", args, { cwd: root, maxBuffer: 64 << 20, windowsHide: true }, (err, stdout) => done(err ? null : String(stdout).split("\0").filter(Boolean))),
+    );
+  return Promise.all([
+    run(["ls-files", "-z", "-m", "-o", "--exclude-standard"]), // changed in the work tree, and untracked
+    run(["diff", "-z", "--cached", "--name-only", "--relative"]), // staged (a command ran git add)
+  ]).then(([work, staged]) =>
+    work === null ? null : [...new Set([...work, ...(staged ?? [])])].filter((f) => !f.split("/").some((seg) => SKIP_DIRS.has(seg))),
+  );
 }
 
 // Same list without blocking the event loop (used while the app is on screen).

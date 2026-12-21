@@ -155,7 +155,7 @@ test("background plans: run_plan returns at once, the plan reports when done, th
   await runTurn({ cfg, client, model: "m", session, task: "go", gate: scriptedGate("deny").gate, background: bg, onEvent: (e) => events.push(e) });
   const planTool = events.find((e) => e.type === "tool_end" && e.name === "run_plan") as Extract<AgentEvent, { type: "tool_end" }>;
   assert.match(planTool.result, /^Started plan p1 in the background: s1/);
-  assert.equal((events.at(-1) as Extract<AgentEvent, { type: "done" }>).text, "Started it."); // main turn ended without waiting
+  assert.ok(events.some((e) => e.type === "done" && e.text === "Started it.")); // main turn ended without waiting (runTurn returned)
   assert.deepEqual(started, ["p1"]);
   assert.match(await finished!, /^1\/1 steps done/);
   assert.ok(events.some((e) => e.type === "agent" && e.id === "p1/s1" && e.name === "s1")); // unique key, short name
@@ -200,4 +200,38 @@ test("the main agent can edit itself; tasks about another repository are noticed
   assert.equal(namedRepo(here, `bump the version in "${other}"`), other);
   assert.equal(namedRepo(here, "bump the version in src/app.ts"), undefined); // inside: fine
   assert.equal(namedRepo(here, `read notes from ${tempDir("plain")}`), undefined); // not a repository
+});
+
+for (const [maxAgents, expected] of [[0, 5], [2, 2]]) test(`subagents at once: ${maxAgents ? `at most ${maxAgents}, the others wait their turn` : "no limit by default, all start together"}`, async () => {
+  const root = tempDir("orch-slots");
+  let now = 0;
+  let peak = 0;
+  const inner = routedClient((role, n) =>
+    role === "orchestrator"
+      ? n === 0 ? plan(["a", "b", "c", "d", "e"].map((id) => ({ id, goal: `create ${id}.txt`, strategy: "solo", check: `test -f ${id}.txt` }))) : { text: "all done" }
+      : n === 0 ? { calls: [{ name: "edit", args: { path: "", old_text: "", new_text: "1\n" } }] } : { text: "made it" },
+  ) as any;
+  // Every worker writes its own file (the goal names it); count requests in flight from workers.
+  const client = {
+    chat: { completions: { create: async (body: any) => {
+      const worker = !String(body.messages[0]?.content ?? "").includes("orchestrator");
+      if (worker) {
+        now++;
+        peak = Math.max(peak, now);
+        await new Promise((r) => setTimeout(r, 40));
+        now--;
+        const goal = /create (\w)\.txt/.exec(String(body.messages[1]?.content ?? ""))?.[1];
+        if (body.messages.filter((m: any) => m.role === "assistant").length === 0 && goal)
+          return (async function* () { yield { choices: [{ delta: { tool_calls: [{ index: 0, id: `c${goal}`, function: { name: "edit", arguments: JSON.stringify({ path: `${goal}.txt`, old_text: "", new_text: "1\n" }) } }] } }] }; })();
+      }
+      return inner.chat.completions.create(body);
+    } } },
+  } as never;
+  const cfg = { ...loadConfig(), orchestrate: true, maxAgents };
+  const events: AgentEvent[] = [];
+  await runTurn({ cfg, client, model: "m", session: sessionFor(root, cfg), task: "go", gate: scriptedGate("deny").gate, onEvent: (e) => events.push(e) });
+  const result = (events.find((e) => e.type === "tool_end" && e.name === "run_plan") as Extract<AgentEvent, { type: "tool_end" }>).result;
+  assert.match(result, /^5\/5 steps done/);
+  assert.equal(peak, expected);
+  assert.equal(events.some((e) => e.type === "agent" && /waiting for a free agent/.test(e.activity ?? "")), maxAgents > 0);
 });

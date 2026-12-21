@@ -206,7 +206,7 @@ model (`/model`) and agents; a tab bar at the top shows them all once there is m
 | Key | Does |
 |---|---|
 | Ctrl+N or `/new [task]` | Open a new task tab (and start the task in it) |
-| Ctrl+O or `/tasks` | The task list: status, last step, folder, model, time and tokens of every task. ↑/↓ choose, Enter opens, `n` new, `s` stops, `x` closes (twice for a running task), Esc back |
+| Ctrl+O or `/tasks` | The task list, one row per task: status, task, folder, model, running agents, time and tokens, with its last step under it. ↑/↓ choose, Enter opens, `n` new, `s` stops, `x` closes (twice for a running task), Esc back |
 | Alt+1…9, Alt+←/→, `/tab <n>` | Switch tabs (Ctrl+←/→ too, where the terminal reports it) |
 | `/close [n]` | Close a tab; a running task is stopped first |
 | Esc | Stops the agents of the shown tab only; the other tabs keep running |
@@ -303,6 +303,14 @@ Steps whose dependencies are done run in parallel. While they work the app shows
 current action. **↑/↓ and Enter** switch the screen to that agent's own live conversation; **Esc** goes back to main.
 Whatever you type while agents work is delivered to the agent on screen before its next step (to main otherwise).
 Every finished step leaves a handoff note; `STATUS.md` tracks the plan. `agents off` gives one agent with `bash` and `edit`.
+
+Agents run all at once by default; there is no queue. `agents max <n>` caps how many subagents work at a time across
+every tab (the rest wait for a free one, and say so); `agents max off` removes the cap again.
+
+Big projects stay responsive: after a bash command only files git reports as changed are checked (not the whole tree),
+`tiny map <folder>` refreshes only that folder, the syntax check runs off the main thread, and the screen only draws the
+messages that fit. On an 80,000-file repository eight parallel agents finish in about 8 s, where it took 33 s with
+a 20 s freeze before.
 
 ### Shared memory
 

@@ -15,6 +15,7 @@ export type Config = {
   permissionMode: Mode; // what happens when an action leaves the project or looks dangerous
   compactAt: number; // tokens of conversation before old tool output is compacted
   orchestrate: boolean; // main agent plans and delegates to subagents (true) or works alone (false)
+  maxAgents: number; // subagents working at the same time, across every task of the app; 0: no limit (default)
   providers: Record<string, Provider>; // user-added (custom) providers
   models: string[]; // models picked before ("provider:model"), newest first: listed by /models, completed by /model
 };
@@ -29,7 +30,7 @@ export const PRESETS: Record<string, Provider> = {
   deepseek: { baseURL: "https://api.deepseek.com", keyEnv: "DEEPSEEK_API_KEY", needsKey: true },
 };
 
-const DEFAULTS: Config = { model: "ollama:qwen2.5-coder:14b", maxIterations: 0, permissionMode: "ask", compactAt: 90_000, orchestrate: true, providers: {}, models: [] };
+const DEFAULTS: Config = { model: "ollama:qwen2.5-coder:14b", maxIterations: 0, permissionMode: "ask", compactAt: 90_000, orchestrate: true, maxAgents: 0, providers: {}, models: [] };
 
 function readJson<T>(file: string, fallback: T): T {
   if (!existsSync(file)) return fallback;

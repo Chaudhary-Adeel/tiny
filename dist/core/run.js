@@ -34,7 +34,7 @@ export async function runTurn(o) {
     const first = !session.messages.some((m) => m.role === "user"); // rules once per conversation, like the notes
     addTask(session, o.task, [first && projectRules(session.root), memoryContext(session.root), board].filter(Boolean).join("\n\n"));
     const tools = cfg.orchestrate
-        ? [...WORKER_TOOLS, createRunPlan({ client: o.client, model: o.model, main: session, team: o.team, maxIterations: cfg.maxIterations, compactAt: cfg.compactAt, emit: o.onEvent, inbox: o.inbox, background: o.background })]
+        ? [...WORKER_TOOLS, createRunPlan({ client: o.client, model: o.model, main: session, team: o.team, maxAgents: cfg.maxAgents, maxIterations: cfg.maxIterations, compactAt: cfg.compactAt, emit: o.onEvent, inbox: o.inbox, background: o.background })]
         : WORKER_TOOLS;
     await runAgent({
         client: o.client, model: o.model, session, tools, gate: o.gate, signal: o.signal, who, inbox: () => o.inbox?.("main") ?? [],

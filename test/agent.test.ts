@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fakeClient, fakeClientFrom, scriptedGate, tempDir } from "./helpers.ts";
-import { onlyLooks, parseArgs, runAgent, type AgentEvent } from "../src/core/agent.ts";
+import { mayWrite, onlyLooks, parseArgs, runAgent, type AgentEvent } from "../src/core/agent.ts";
 import { addTask, compact, newSession, restoreReasoning, trimOldest } from "../src/core/session.ts";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -374,4 +374,9 @@ test("a background start is not a check: the verify gate still asks", async () =
   const bg = { calls: [{ name: "bash", args: { command: "echo serving", background: true } }] };
   const { events } = await run([write, bg, { text: "done" }]);
   assert.equal(events.filter((e) => e.type === "notice" && /not verified/.test(e.text)).length, 1);
+});
+
+test("mayWrite: looking commands that write through a redirect, tee or -i still count as writing", () => {
+  for (const c of ["echo x > a.txt", "cat a >> b", "grep x a | tee out.txt", "find . -name '*.tmp' -delete", "sed -i 's/a/b/' f", "npm test"]) assert.ok(mayWrite(c), c);
+  for (const c of ["cat a.txt", "ls 2>/dev/null", "grep -rn x src 2>&1", "git status", "tiny map src"]) assert.ok(!mayWrite(c), c);
 });

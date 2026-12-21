@@ -26,7 +26,27 @@ import { markdown } from "./markdown.ts";
 const PKG = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string; author: string; homepage: string };
 const ACCENT = "#00ffff"; // cyan, not blue: blue is for strategy names in the agent panel
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const MAX_RENDERED = 200; // items laid out per frame; keeps long sessions fast
+const MAX_RENDERED = 200; // items kept per subagent transcript
+
+// Lines an item takes at this width, roughly (wrapping, margins). Only an estimate: it decides how many items to lay
+// out, and it errs high.
+export function itemLines(it: Item, width: number): number {
+  const w = Math.max(20, width - 6);
+  const wrapped = (t: string) => t.split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(l.length / w)), 0);
+  if (it.kind === "tool") return 1 + (it.detail ? wrapped(it.detail) : 0);
+  if (it.kind === "notice") return wrapped(it.text);
+  return 1 + wrapped(it.kind === "user" && it.text.length > 1000 ? it.text.slice(0, 400) : it.text);
+}
+
+// The newest items that fill the screen, plus what is scrolled into view and a screen's margin. Laying out every item
+// on each redraw (12 a second while agents work) cost ~2 s a frame with long replies: the app and every agent's
+// events stood still behind it. The caller widens the window as you scroll up, so older items stay reachable.
+export function windowItems<T extends Item>(items: T[], width: number, lines: number): T[] {
+  let used = 0;
+  let from = items.length;
+  while (from > 0 && used < lines) used += itemLines(items[--from], width);
+  return items.slice(from);
+}
 
 type Item =
   | { id: number; kind: "user" | "assistant" | "info" | "notice" | "error" | "help"; text: string }
@@ -202,66 +222,145 @@ function chatState(c: Chat, asking: boolean, frame: number): { icon: string; col
 const elapsed = (c: Chat) => (c.started ? clock((working(c) ? Date.now() : (c.ended ?? Date.now())) - c.started) : "");
 const tokensOf = (c: Chat) => c.session.usage.input + c.session.usage.output;
 
-// One line of tabs, shown once there is more than one task. Titles shrink to fit the width.
+// Exactly w columns: cut with an ellipsis or padded. Every cell of the tab bar and the task table goes through
+// this, so columns line up whatever the titles, folders and models are.
+const fit = (s: string, w: number, right = false): string => {
+  if (w <= 0) return "";
+  const t = s.length > w ? `${s.slice(0, Math.max(0, w - 1))}…` : s;
+  return right ? t.padStart(w) : t.padEnd(w);
+};
+
+// Tabs of equal width on one line, and under them a rule that is bright under the shown tab (like browser tabs).
+// With more tabs than fit, the ones around the shown tab are drawn and the rest counted at the edges.
 function TabBar({ chats, current, frame, asking, width }: { chats: Chat[]; current: Chat; frame: number; asking: Set<Chat>; width: number }) {
-  const room = Math.max(6, Math.floor((width - 2) / chats.length) - 6);
-  return h(Box, { paddingX: 1, flexShrink: 0 },
-    ...chats.map((c, i) => {
-      const st = chatState(c, asking.has(c), frame);
-      const on = c === current;
-      const title = (c.title || "new task").slice(0, room);
-      return h(Box, { key: c.n, marginRight: 1, flexShrink: 0 },
-        h(Text, { backgroundColor: on ? ACCENT : undefined, color: on ? "black" : undefined, bold: on || c.unread, dimColor: !on && !c.unread && !asking.has(c) },
-          ` ${i + 1} `,
-          h(Text, { color: on ? "black" : st.color }, st.icon),
-          ` ${title}${c.unread && !on ? " •" : ""} `));
-    }),
-    h(Box, { flexGrow: 1 }),
-    h(Text, { dimColor: true }, "^O tasks · ^N new"));
+  const hint = " ^O tasks  ^N new ";
+  const avail = Math.max(12, width - hint.length - 2);
+  const MIN = 14;
+  const fits = Math.max(1, Math.min(chats.length, Math.floor(avail / MIN)));
+  const at = chats.indexOf(current);
+  const from = Math.max(0, Math.min(at - Math.floor(fits / 2), chats.length - fits));
+  const shown = chats.slice(from, from + fits);
+  const before = from;
+  const after = chats.length - from - fits;
+  const edge = (n: number) => (n ? `+${n} ` : "");
+  const tabW = Math.min(32, Math.floor((avail - edge(before).length - edge(after).length) / shown.length));
+  const used = edge(before).length + tabW * shown.length + edge(after).length;
+  const tabs = shown.map((c) => {
+    const i = chats.indexOf(c);
+    const st = chatState(c, asking.has(c), frame);
+    const on = c === current;
+    const mark = c.unread && !on ? " •" : "";
+    const title = fit(`${c.title || "new task"}`, tabW - 7 - mark.length);
+    const bg = on ? "#1b3f47" : undefined;
+    return h(Text, { key: c.n },
+      h(Text, { backgroundColor: bg, color: on ? ACCENT : "gray", bold: on }, ` ${i + 1} `),
+      h(Text, { backgroundColor: bg, color: st.color }, st.icon),
+      h(Text, { backgroundColor: bg, bold: on || c.unread, color: asking.has(c) ? "yellow" : on ? "white" : undefined, dimColor: !on && !c.unread && !asking.has(c) }, ` ${title}`),
+      h(Text, { backgroundColor: bg, color: ACCENT }, mark),
+      h(Text, { backgroundColor: bg }, " "),
+      h(Text, { color: "gray" }, "│"));
+  });
+  const rule = shown.map((c) => h(Text, { key: c.n, color: c === current ? ACCENT : "gray", dimColor: c !== current }, (c === current ? "━" : "─").repeat(tabW)));
+  return h(Box, { flexDirection: "column", flexShrink: 0, paddingX: 1 },
+    h(Box, null,
+      h(Text, { dimColor: true }, edge(before)),
+      ...tabs,
+      h(Text, { dimColor: true }, edge(after)),
+      h(Box, { flexGrow: 1 }),
+      h(Text, null, h(Text, { color: ACCENT, bold: true }, " ^O"), h(Text, { dimColor: true }, " tasks  "), h(Text, { color: ACCENT, bold: true }, "^N"), h(Text, { dimColor: true }, " new "))),
+    h(Text, null,
+      h(Text, { color: "gray", dimColor: true }, "─".repeat(edge(before).length)),
+      ...rule,
+      h(Text, { color: "gray", dimColor: true }, "─".repeat(Math.max(0, width - 2 - used)))));
 }
 
-// Every task at once: what it is doing, where, with which model, for how long. Manage them from here.
-function TaskList({ chats, current, sel, frame, asking, confirm }: { chats: Chat[]; current: Chat; sel: number; frame: number; asking: Set<Chat>; confirm: number | null }) {
+// "openrouter:deepseek/deepseek-chat-v3" -> "deepseek-chat-v3": the model's own name; the status bar has the full one.
+const shortModel = (spec: string) => spec.slice(spec.indexOf(":") + 1).split("/").pop() || spec;
+
+type Column = { key: string; title: string; width: number; right?: boolean; drop: number }; // drop: lower goes first when narrow
+
+// Every task in one table: status, task, folder, model, agents, time, tokens. Fixed column widths, numbers on the
+// right, the chosen row highlighted across its full width, each task's latest step under its name.
+function TaskList({ chats, current, sel, frame, asking, confirm, width }: { chats: Chat[]; current: Chat; sel: number; frame: number; asking: Set<Chat>; confirm: number | null; width: number }) {
   const states = chats.map((c) => chatState(c, asking.has(c), frame));
-  const count = (l: string) => states.filter((s) => s.label === l).length;
-  const summary = [
-    count("working") + count("agents") && `${count("working") + count("agents")} working`,
-    count("needs you") && `${count("needs you")} need you`,
-    count("done") && `${count("done")} done`,
-    count("failed") && `${count("failed")} failed`,
-  ].filter(Boolean).join(" · ");
-  const fixed = (width: number, child: unknown) => h(Box, { width, flexShrink: 0 }, child as never);
+  const count = (...labels: string[]) => states.filter((s) => labels.includes(s.label)).length;
+  const GAP = 2;
+  const all: Column[] = [
+    { key: "n", title: "#", width: 3, right: true, drop: 9 },
+    { key: "status", title: "STATUS", width: 12, drop: 9 },
+    { key: "task", title: "TASK", width: 0, drop: 9 },
+    { key: "folder", title: "FOLDER", width: 14, drop: 2 },
+    { key: "model", title: "MODEL", width: 18, drop: 1 },
+    { key: "agents", title: "AGENTS", width: 6, right: true, drop: 3 },
+    { key: "time", title: "TIME", width: 6, right: true, drop: 5 },
+    { key: "tokens", title: "TOKENS", width: 7, right: true, drop: 4 },
+  ];
+  const inner = width - 4; // paddingX and the selection bar
+  let cols = all;
+  const taskWidth = (cs: Column[]) => inner - cs.reduce((n, c) => n + c.width, 0) - GAP * (cs.length - 1);
+  while (taskWidth(cols) < 24 && cols.some((c) => c.drop < 9)) {
+    const lowest = Math.min(...cols.map((c) => c.drop));
+    cols = cols.filter((c) => c.drop !== lowest);
+  }
+  cols = cols.map((c) => (c.key === "task" ? { ...c, width: Math.max(10, taskWidth(cols)) } : c));
+  const taskAt = cols.slice(0, cols.findIndex((c) => c.key === "task")).reduce((n, c) => n + c.width + GAP, 0);
+
+  const cell = (c: Chat, i: number, key: string): [string, Record<string, unknown>] => {
+    const st = states[i];
+    const agents = [...c.agents.values()].filter((r) => r.status === "running").length;
+    switch (key) {
+      case "n": return [`${i + 1}`, { bold: true }];
+      case "status": return [`${st.icon} ${st.label}`, { color: st.color }];
+      case "task": return [`${c.title || "new task"}${c.unread && c !== current ? " •" : ""}`, { bold: c === current || c.unread }];
+      case "folder": return [basename(c.root), { dimColor: true }];
+      case "model": return [shortModel(c.model), { dimColor: true }];
+      case "agents": return [agents ? String(agents) : "–", { color: agents ? ACCENT : "gray" }];
+      case "time": return [elapsed(c) || "–", { dimColor: true }];
+      default: return [tokensOf(c) ? k(tokensOf(c)) : "–", { dimColor: true }];
+    }
+  };
+  const SEL_BG = "#1b3f47";
+  const row = (c: Chat, i: number) => {
+    const on = i === sel;
+    return h(Box, { key: c.n },
+      h(Text, { color: ACCENT }, on ? "▌" : " "),
+      h(Text, null, ...cols.flatMap((col, j) => {
+        const [text, style] = cell(c, i, col.key);
+        return [
+          h(Text, { key: col.key, ...style, ...(on && { backgroundColor: SEL_BG, dimColor: false }) }, fit(text, col.width, col.right)),
+          j < cols.length - 1 ? h(Text, { key: `${col.key}-g`, backgroundColor: on ? SEL_BG : undefined }, " ".repeat(GAP)) : null,
+        ];
+      })));
+  };
+  const keys: [string, string][] = [["↑↓", "move"], ["enter", "open"], ["n", "new"], ["s", "stop"], ["x", "close"], ["1-9", "jump"], ["esc", "back"]];
+  const chip = (n: number, text: string, color: string) => (n ? h(Text, { color }, `   ${text.replace("#", String(n))}`) : null);
+
   return h(Box, { flexDirection: "column", flexGrow: 1, paddingX: 1 },
     h(Box, { marginBottom: 1 },
-      h(Text, { backgroundColor: ACCENT, color: "black", bold: true }, " Tasks "),
-      h(Text, { dimColor: true }, `  ${chats.length} open${summary ? ` · ${summary}` : ""}`)),
+      h(Text, { backgroundColor: ACCENT, color: "black", bold: true }, " TASKS "),
+      h(Text, { dimColor: true }, `   ${chats.length} open`),
+      chip(count("working", "agents"), `${SPIN[frame]} # working`, ACCENT),
+      chip(count("needs you"), "? # need you", "yellow"),
+      chip(count("done"), "✓ # done", "green"),
+      chip(count("failed"), "✗ # failed", "red"),
+      chip(count("stopped"), "■ # stopped", "gray")),
+    h(Box, null,
+      h(Text, null, " "),
+      h(Text, { bold: true, dimColor: true }, cols.map((col) => fit(col.title, col.width, col.right)).join(" ".repeat(GAP)))),
+    h(Text, { color: "gray", dimColor: true }, "─".repeat(Math.max(0, width - 2))),
     ...chats.flatMap((c, i) => {
-      const st = states[i];
-      const on = i === sel;
       const last = c.running ? oneLine(c.activeTool) || `thinking · step ${c.step}` : lastLine(c);
-      const agents = [...c.agents.values()].filter((r) => r.status === "running").length;
       return [
-        h(Box, { key: `${c.n}` },
-          fixed(2, h(Text, { color: ACCENT }, on ? "›" : " ")),
-          fixed(3, h(Text, { bold: true, inverse: on }, `${i + 1}`)),
-          fixed(2, h(Text, { color: st.color }, st.icon)),
-          fixed(11, h(Text, { color: st.color }, st.label)),
-          h(Box, { flexGrow: 1, flexShrink: 1 }, h(Text, { bold: c === current || c.unread, wrap: "truncate-end" }, c.title || "new task")),
-          h(Box, { flexShrink: 0, marginLeft: 2 }, h(Text, { dimColor: true }, [
-            basename(c.root),
-            c.model.length > 28 ? `${c.model.slice(0, 27)}…` : c.model,
-            agents ? `${agents} agents` : "",
-            elapsed(c),
-            tokensOf(c) ? `${k(tokensOf(c))} tok` : "",
-          ].filter(Boolean).join(" · ")))),
-        last ? h(Box, { key: `${c.n}-l`, paddingLeft: 18 }, h(Text, { dimColor: true, wrap: "truncate-end" }, `└ ${last}`)) : null,
+        row(c, i),
+        last ? h(Box, { key: `${c.n}-l` }, h(Text, { dimColor: true }, " ".repeat(1 + taskAt) + fit(`└ ${last}`, Math.max(10, inner - taskAt)))) : null,
       ];
     }),
     h(Box, { flexGrow: 1 }),
     confirm !== null
       ? h(Text, { color: "yellow" }, `Task ${chats.findIndex((c) => c.n === confirm) + 1} is still working. Press x again to stop and close it.`)
       : null,
-    h(Text, { dimColor: true }, "↑↓ choose · enter open · n new · s stop · x close · 1-9 open · esc back"));
+    h(Text, { color: "gray", dimColor: true }, "─".repeat(Math.max(0, width - 2))),
+    h(Text, null, ...keys.flatMap(([key, what]) => [h(Text, { key, color: ACCENT, bold: true }, ` ${key}`), h(Text, { key: `${key}-d`, dimColor: true }, ` ${what}  `)])));
 }
 
 function lastLine(c: Chat): string {
@@ -757,12 +856,13 @@ function App({ start }: { start: string }) {
   const watched = chat.viewing ? chat.transcripts.get(chat.viewing) : undefined;
   const watchedRow = chat.viewing ? chat.agents.get(chat.viewing) : undefined;
   const shown = watched ? watched.items : chat.items;
-  const visible = shown.slice(-MAX_RENDERED);
+  // Scrolled up: three times the distance, so a high estimate can never stop the scroll short of the oldest item.
+  const visible = windowItems(shown, columns, rows * 2 + scroll * 3 + 20);
   const liveText = watched ? watched.live : chat.live;
   // The viewport takes the space left over and clips; the content is pinned to its bottom and shifted down by
   // `scroll` lines to reveal older text. Input and status bar can never be pushed off screen.
   const conversation = overview
-    ? h(TaskList, { chats, current: chat, sel, frame, asking, confirm: confirmClose })
+    ? h(TaskList, { chats, current: chat, sel, frame, asking, confirm: confirmClose, width: columns })
     : chat.items.length === 0 && !working(chat)
     ? h(Welcome, { tabs: chats.length })
     : h(Box, { flexGrow: 1, flexShrink: 1, flexBasis: 0, flexDirection: "column" },

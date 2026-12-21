@@ -33,7 +33,36 @@ export type OrchestratorDeps = {
   inbox?: (id: string) => string[]; // messages the user typed to a step while it runs
   background?: Background; // set: run_plan returns at once and the plan reports when it is done
   team?: string; // the app task that owns this plan: its subagents are its team on the board
+  maxAgents?: number; // subagents at once in this process (all plans, all tasks); 0 or unset: no limit
 };
+
+// Optional agent slots for the whole process (agents max <n>). Off by default: every agent starts at once. Worth
+// turning on for a server that runs only a few requests at a time (Ollama: 1-4), where agents beyond that would
+// only wait on the server anyway; then the rest wait for a slot, in order, and say so.
+const slots = { busy: 0, queue: [] as Array<() => void> };
+async function takeSlot(limit: number, signal: AbortSignal | undefined, waiting: (ahead: number) => void): Promise<boolean> {
+  if (slots.busy < limit && !slots.queue.length) return (slots.busy++, true);
+  waiting(slots.queue.length + 1);
+  return new Promise((done) => {
+    const go = () => {
+      signal?.removeEventListener("abort", stop);
+      slots.busy++;
+      done(true);
+    };
+    const stop = () => {
+      slots.queue = slots.queue.filter((f) => f !== go);
+      done(false);
+    };
+    if (signal?.aborted) return stop();
+    signal?.addEventListener("abort", stop, { once: true });
+    slots.queue.push(go);
+  });
+}
+function giveSlot(limit: number): void {
+  slots.busy--;
+  while (slots.busy < limit && slots.queue.length) slots.queue.shift()!();
+}
+export const agentSlots = () => ({ busy: slots.busy, waiting: slots.queue.length });
 
 // Plans that run while the main agent stays free (the app). Without it (tiny run, evals) run_plan waits.
 export type Background = { next: () => string; signal: AbortSignal; start: (id: string, steps: Step[], result: Promise<string>) => void };
@@ -178,6 +207,18 @@ type WorkerOpts = { id: string; role: string; root?: string; tools?: Tool[]; who
 // One fresh agent. It sees its goal, the check, earlier feedback and the project memory, nothing else.
 // Its events are forwarded (as "subagent") so the app can show its transcript when you switch to it.
 async function worker(task: string, ctx: ToolCtx, deps: OrchestratorDeps, activity: (a: string) => void, w: WorkerOpts) {
+  const limit = deps.maxAgents ?? 0;
+  if (limit <= 0) return workerRun(task, ctx, deps, activity, w); // no limit: start at once
+  if (!(await takeSlot(limit, ctx.signal, (ahead) => activity(`waiting for a free agent (${limit} working, ${ahead} in line)`))))
+    return { text: "Stopped before it started.", ok: false, changes: [] as Change[], once: "" };
+  try {
+    return await workerRun(task, ctx, deps, activity, w);
+  } finally {
+    giveSlot(limit);
+  }
+}
+
+async function workerRun(task: string, ctx: ToolCtx, deps: OrchestratorDeps, activity: (a: string) => void, w: WorkerOpts) {
   const session = newSession(w.root ?? ctx.root);
   session.messages.push({ role: "user", content: withImages(session, task) }); // images the goal names
   let result: { text: string; ok: boolean; changes: Change[] } = { text: "", ok: false, changes: [] };

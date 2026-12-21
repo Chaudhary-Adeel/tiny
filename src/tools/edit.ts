@@ -47,7 +47,7 @@ export const edit: Tool = {
 
     if (oldText === "") {
       if (existsSync(full)) return `Error: ${shown} already exists. To change it, pass the exact old_text to replace.`;
-      const broken = off("syntax") ? null : syntaxError(newText, full);
+      const broken = off("syntax") ? null : await syntaxError(newText, full);
       if (broken) return `Error: ${shown} was not created: its content has a syntax error.\n${broken}\nFix new_text and try again.`;
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, newText);
@@ -71,8 +71,8 @@ export const edit: Tool = {
       note = " Matched ignoring whitespace; indentation follows the file.";
     }
 
-    const broken = off("syntax") ? null : syntaxError(next, full);
-    if (broken && !syntaxError(text, full)) return `Error: not applied: this edit would break the syntax of ${shown}.\n${broken}\nFix new_text and try again.`;
+    const broken = off("syntax") ? null : await syntaxError(next, full);
+    if (broken && !(await syntaxError(text, full))) return `Error: not applied: this edit would break the syntax of ${shown}.\n${broken}\nFix new_text and try again.`;
     writeFileSync(full, next);
     const [added, removed] = [lineCount(newText), lineCount(oldText)];
     ctx.recordChange?.(shown, added, removed);

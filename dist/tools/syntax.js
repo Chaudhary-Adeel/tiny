@@ -1,12 +1,14 @@
 // Syntax check after an edit (SWE-agent's lint-on-edit): a broken file is refused at once, instead of the agent
 // finding out through a failing build three calls later. Only parse errors count; types and lint are the
 // project's own business. No checker for the file type (or none installed): no opinion.
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
-export function syntaxError(text, file) {
+// Async: the checker is a separate process (node --check, python), and the app with every other agent keeps running
+// while it starts. A blocking spawn froze them all for each .js or .py edit.
+export async function syntaxError(text, file) {
     const ext = extname(file).toLowerCase();
     if (ext === ".json") {
         try {
@@ -40,17 +42,21 @@ function typescript(text) {
         process.emitWarning = warn;
     }
 }
-function external(text, ext, cmd, args) {
-    const dir = mkdtempSync(join(tmpdir(), "tiny-syntax-"));
+async function external(text, ext, cmd, args) {
+    const dir = await mkdtemp(join(tmpdir(), "tiny-syntax-"));
     const file = join(dir, `check${ext}`);
     try {
-        writeFileSync(file, text);
-        const r = spawnSync(cmd, [...args, file], { encoding: "utf8", timeout: 10_000, windowsHide: true });
-        if (r.error || r.status === null || r.status === 0)
-            return null; // missing checker or timeout: no opinion
-        return (r.stderr || r.stdout).replaceAll(file, "line").split("\n").filter((l) => l.trim() && !/^\s+at |^Node\.js v/.test(l)).slice(0, 6).join("\n");
+        await writeFile(file, text);
+        const r = await new Promise((done) => execFile(cmd, [...args, file], { encoding: "utf8", timeout: 10_000, windowsHide: true, maxBuffer: 1 << 20 }, (e, stdout, stderr) => {
+            // Missing checker or timeout: no opinion. Only a checker that ran and said no counts.
+            const ran = !e || typeof e.code === "number";
+            done({ failed: !!e && ran && !e.killed, out: String(stderr || stdout) });
+        }));
+        if (!r.failed)
+            return null;
+        return r.out.replaceAll(file, "line").split("\n").filter((l) => l.trim() && !/^\s+at |^Node\.js v/.test(l)).slice(0, 6).join("\n");
     }
     finally {
-        rmSync(dir, { recursive: true, force: true });
+        await rm(dir, { recursive: true, force: true });
     }
 }
