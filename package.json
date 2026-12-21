@@ -1,0 +1,33 @@
+{
+  "name": "tiny-harness",
+  "version": "0.1.0",
+  "description": "Minimal, model-agnostic agent harness built for weak open models",
+  "author": "Muhammad Adeel",
+  "homepage": "https://github.com/chaudhary-adeel/tiny-harness",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "tiny": "src/cli.ts"
+  },
+  "scripts": {
+    "start": "node src/cli.ts",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc",
+    "eval": "node src/eval/main.ts",
+    "check:reasoning": "node src/eval/reasoning.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "ink": "^8.0.0",
+    "openai": "^7.74.1",
+    "playwright-core": "^1.66.0",
+    "react": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.3.0",
+    "typescript": "^5.9.0"
+  }
+}
