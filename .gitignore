@@ -1,0 +1,11 @@
+node_modules/
+*.log
+.env
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# Unrelated notes (SDS plugin map), not part of this project.
+/system_mapping_v2.md
+.tiny-paste/
+.claude/

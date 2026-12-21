@@ -3,6 +3,26 @@
 A minimal, model-agnostic coding agent harness, built so that small open models do good work.
 By Muhammad Adeel.
 
+```
+[0_0] tiny-harness · v0.1.0 · Muhammad Adeel (https://github.com/chaudhary-adeel/tiny-harness)
+
+ › make greet say Hello
+   ✓ bash  tiny map  2 lines
+   ✗ bash  cat ../secrets.txt  not allowed
+   ✓ edit  src/app.ts  +1 −1
+   ● Changes not verified yet: asked the agent to run a check.
+   ✓ bash  grep -n Hello src/app.ts  1 line
+
+   Done
+   Updated greet in src/app.ts:
+   • hi → Hello, …!
+
+   changed  src/app.ts +1 −1
+──────────────────────────────────────────────────────────────────────────────────
+ › Ask for a change, or /help
+ my-app · gemma:chat_model · ask                         13.7k tokens · 74% cached
+```
+
 Full-screen app: answers render as markdown, each tool call is one line (details only on failure),
 the mouse wheel or PgUp/PgDn scrolls, Esc stops the agent. To select text with the mouse hold Shift while dragging
 (the app reports the wheel to itself, as full-screen terminal apps do).
