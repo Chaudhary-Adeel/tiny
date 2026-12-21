@@ -15,8 +15,8 @@
     "typecheck": "tsc --noEmit",
     "eval": "node src/eval/main.ts",
     "check:reasoning": "node src/eval/reasoning.ts",
-    "build": "tsc",
-    "prepare": "tsc"
+    "build": "tsc --noCheck",
+    "prepare": "tsc --noCheck"
   },
   "engines": {
     "node": ">=22.18"
