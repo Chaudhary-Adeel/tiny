@@ -10,7 +10,7 @@ const MAP_LIMIT = 6000; // chars; bigger maps fall back to a folder summary
 
 export function renderMap(root: string, path = ""): string {
   const prefix = path.replace(/\\/g, "/").replace(/^\.\/?|\/+$/g, "");
-  const files = Object.entries(loadIndex(root)).filter(([f]) => !prefix || f === prefix || f.startsWith(prefix + "/"));
+  const files = Object.entries(loadIndex(root, prefix)).filter(([f]) => !prefix || f === prefix || f.startsWith(prefix + "/"));
   if (!files.length) return `No source files under "${prefix || "."}". Use ls to look around.`;
 
   const full = files

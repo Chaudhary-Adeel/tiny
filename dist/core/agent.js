@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { listFilesAsync } from "../codemap/index.js";
+import { changedFilesAsync, listFilesAsync } from "../codemap/index.js";
 import { stripComments, toNative } from "../safety/analyze.js";
 import { release, updatesFor } from "../memory/board.js";
 import { off } from "../paths.js";
@@ -26,7 +26,7 @@ export function parseArgs(raw) {
 export async function runAgent(o) {
     const { session } = o;
     const ledger = new Map(); // rule 3: every file this turn touched, shown to the user at the end
-    const state = { unverified: false, added: 0, nudged: false, report: "", trimmed: false, doneAsked: false, ownEdits: false, forcedRepair: false, overflowRetried: false, outages: 0, stalled: 0, nudgedAt: 0, tried: new Set(), states: new Set(), recent: [] };
+    const state = { ranBash: false, unverified: false, added: 0, nudged: false, report: "", trimmed: false, doneAsked: false, ownEdits: false, forcedRepair: false, overflowRetried: false, outages: 0, stalled: 0, nudgedAt: 0, tried: new Set(), states: new Set(), recent: [] };
     const ctx = {
         root: session.root,
         gate: o.gate,
@@ -54,7 +54,7 @@ export async function runAgent(o) {
     const finish = async (text, stoppedBy, iterations) => {
         if (o.who)
             release(o.memoryRoot ?? session.root, o.who); // done: the files are free for others
-        const viaBash = await bashChanges(session.root, started, ledger);
+        const viaBash = state.ranBash ? await bashChanges(session.root, started, ledger) : []; // only bash writes outside the ledger
         o.onEvent({ type: "done", text, stoppedBy, iterations, changes: [...ledger.values(), ...viaBash] });
     };
     for (let iter = 1;; iter++) {
@@ -284,6 +284,8 @@ const sleep = (ms, signal) => new Promise((done) => {
 const OVERFLOW = /context.{0,20}(length|window|size)|maximum context|too many tokens|prompt is too long|exceeds? .{0,30}tokens/i;
 // Commands that only look: running them does not check that a change works.
 const LOOK = /^(cat|head|tail|less|ls|dir|pwd|echo|printf|wc|grep|rg|find|tree|stat|file|which|type|sed\s+-n|git\s+(diff|status|log|show|blame)|tiny\s+(map|find|notes?|who|msg))\b/;
+// Could this command have written a file? Looking commands can, through a redirect, tee or an in-place flag.
+export const mayWrite = (command) => !onlyLooks(command) || /(^|[^\d&>])>(?!&)|\btee\b|\s-delete\b|\s-exec\b|\bsed\s+(-\w*\s+)*-i/.test(stripComments(command));
 export const onlyLooks = (command) => stripComments(command).split(/&&|\|\||[;|\n]/).map((p) => p.trim()).filter(Boolean).every((p) => LOOK.test(p.replace(/^cd\s+\S+\s*$/, "pwd")));
 async function runTool(o, ctx, c, state) {
     if (o.signal?.aborted)
@@ -319,6 +321,8 @@ async function runTool(o, ctx, c, state) {
         // It may also have changed files (npm install, a generator): other calls can give new answers now,
         // only its own back-to-back repeats still count.
         // A background start has not finished yet, so it checks nothing.
+        if (tool.def.function.name === "bash" && !result.startsWith("Permission denied") && mayWrite(String(args.command ?? "")))
+            state.ranBash = true; // a background job writes too
         if (tool.def.function.name === "bash" && !result.startsWith("Permission denied") && !args.background && !onlyLooks(String(args.command ?? ""))) {
             state.unverified = false;
             // A command that succeeds and that it has not run since the last progress may have written files (install,
@@ -341,8 +345,12 @@ async function runTool(o, ctx, c, state) {
 }
 // Files changed this run that edit did not record: written by bash commands (scripts, generators, stray test files).
 // shortcut: finds new and modified files by mtime, not deleted ones.
+// Only files git sees as changed are looked at: statting every file of a big project at the end of every run (ten
+// subagents finishing together: a million stats) froze the app for many seconds.
 async function bashChanges(root, since, ledger) {
-    const files = (await listFilesAsync(root)).filter((f) => !ledger.has(f));
-    const changed = await Promise.all(files.map((f) => stat(join(root, f)).then((st) => st.mtimeMs >= since, () => false)));
+    const files = ((await changedFilesAsync(root)) ?? (await listFilesAsync(root)).slice(0, 20_000)).filter((f) => !ledger.has(f));
+    const changed = [];
+    for (let i = 0; i < files.length; i += 256) // in batches: never flood the file system threads other agents need
+        changed.push(...(await Promise.all(files.slice(i, i + 256).map((f) => stat(join(root, f)).then((st) => st.mtimeMs >= since, () => false)))));
     return files.filter((_, i) => changed[i]).map((path) => ({ path, added: 0, removed: 0, via: "bash" }));
 }

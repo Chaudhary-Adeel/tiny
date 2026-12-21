@@ -16,6 +16,36 @@ import { WORKER_TOOLS } from "../tools/index.js";
 import { runAgent } from "./agent.js";
 import { systemPrompt } from "./prompt.js";
 import { newSession, withImages } from "./session.js";
+// Optional agent slots for the whole process (agents max <n>). Off by default: every agent starts at once. Worth
+// turning on for a server that runs only a few requests at a time (Ollama: 1-4), where agents beyond that would
+// only wait on the server anyway; then the rest wait for a slot, in order, and say so.
+const slots = { busy: 0, queue: [] };
+async function takeSlot(limit, signal, waiting) {
+    if (slots.busy < limit && !slots.queue.length)
+        return (slots.busy++, true);
+    waiting(slots.queue.length + 1);
+    return new Promise((done) => {
+        const go = () => {
+            signal?.removeEventListener("abort", stop);
+            slots.busy++;
+            done(true);
+        };
+        const stop = () => {
+            slots.queue = slots.queue.filter((f) => f !== go);
+            done(false);
+        };
+        if (signal?.aborted)
+            return stop();
+        signal?.addEventListener("abort", stop, { once: true });
+        slots.queue.push(go);
+    });
+}
+function giveSlot(limit) {
+    slots.busy--;
+    while (slots.busy < limit && slots.queue.length)
+        slots.queue.shift()();
+}
+export const agentSlots = () => ({ busy: slots.busy, waiting: slots.queue.length });
 const SOLO_ATTEMPTS = 2;
 const PAIR_ROUNDS = 3;
 const VOTERS = 3;
@@ -157,6 +187,19 @@ function runStep(s, ctx, deps, activity) {
 // One fresh agent. It sees its goal, the check, earlier feedback and the project memory, nothing else.
 // Its events are forwarded (as "subagent") so the app can show its transcript when you switch to it.
 async function worker(task, ctx, deps, activity, w) {
+    const limit = deps.maxAgents ?? 0;
+    if (limit <= 0)
+        return workerRun(task, ctx, deps, activity, w); // no limit: start at once
+    if (!(await takeSlot(limit, ctx.signal, (ahead) => activity(`waiting for a free agent (${limit} working, ${ahead} in line)`))))
+        return { text: "Stopped before it started.", ok: false, changes: [], once: "" };
+    try {
+        return await workerRun(task, ctx, deps, activity, w);
+    }
+    finally {
+        giveSlot(limit);
+    }
+}
+async function workerRun(task, ctx, deps, activity, w) {
     const session = newSession(w.root ?? ctx.root);
     session.messages.push({ role: "user", content: withImages(session, task) }); // images the goal names
     let result = { text: "", ok: false, changes: [] };

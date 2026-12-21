@@ -14,7 +14,7 @@ export const PRESETS = {
     anthropic: { baseURL: "https://api.anthropic.com/v1/", keyEnv: "ANTHROPIC_API_KEY", needsKey: true },
     deepseek: { baseURL: "https://api.deepseek.com", keyEnv: "DEEPSEEK_API_KEY", needsKey: true },
 };
-const DEFAULTS = { model: "ollama:qwen2.5-coder:14b", maxIterations: 0, permissionMode: "ask", compactAt: 90_000, orchestrate: true, providers: {}, models: [] };
+const DEFAULTS = { model: "ollama:qwen2.5-coder:14b", maxIterations: 0, permissionMode: "ask", compactAt: 90_000, orchestrate: true, maxAgents: 0, providers: {}, models: [] };
 function readJson(file, fallback) {
     if (!existsSync(file))
         return fallback;

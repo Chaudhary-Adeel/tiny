@@ -14,7 +14,10 @@ const SECTIONS = [
             ["connect <name> <url> [--key]", "Add any OpenAI-compatible server"],
             ["disconnect <name>", "Remove a custom server"],
         ]],
-    ["Agents", [["agents [on|off]", "Main agent may delegate big or parallel work to subagents, or always works alone"]]],
+    ["Agents", [
+            ["agents [on|off]", "Main agent may delegate big or parallel work to subagents, or always works alone"],
+            ["agents max <n|off>", "Limit subagents working at the same time (default: no limit); the rest wait their turn"],
+        ]],
     ["Safety", [["mode [ask|auto|deny]", "How actions outside the project are handled"]], "ask: confirm each one   auto: allow without asking   deny: always refuse"],
 ];
 const SESSION = {
@@ -80,7 +83,7 @@ export function completions(line, providers, saved = [], cached = () => []) {
             .filter((a) => a.toLowerCase().startsWith(arg.toLowerCase()) && a !== arg)
             .map((a) => ({ value: `/model ${a}`, hint: saved.includes(a) ? `${a}${a === saved[0] ? "   (active)" : "   (saved)"}` : a }));
     }
-    const args = { models: providers, login: providers, logout: providers, mode: MODES, agents: ["on", "off"], tab: [] };
+    const args = { models: providers, login: providers, logout: providers, mode: MODES, agents: ["on", "off", "max "], tab: [] };
     return (args[word] ?? []).filter((a) => a.startsWith(arg) && a !== arg).map((a) => ({ value: `/${word} ${a}`, hint: a }));
 }
 export function suggest(word) {
@@ -258,9 +261,22 @@ async function dispatch(line, askSecret, where, root) {
         }
         case "agents": {
             if (!args[0])
-                return `Subagents: ${cfg.orchestrate ? "on (main agent plans, subagents do the work)" : "off (one agent does everything)"}`;
+                return `Subagents: ${cfg.orchestrate ? "on (main agent plans, subagents do the work)" : "off (one agent does everything)"}, ${cfg.maxAgents > 0 ? `at most ${cfg.maxAgents} at the same time` : "no limit on how many at once"}.`;
+            if (args[0] === "max") {
+                if (args[1] === "off" || args[1] === "0") {
+                    cfg.maxAgents = 0;
+                    saveConfig(cfg);
+                    return "No limit: every subagent starts at once.";
+                }
+                const n = Number(args[1]);
+                if (!Number.isInteger(n) || n < 1 || n > 64)
+                    return "Usage: agents max <1-64|off>. Useful for a local model server that runs only a few requests at once.";
+                cfg.maxAgents = n;
+                saveConfig(cfg);
+                return `At most ${n} subagents at the same time; the rest wait their turn (plans started from now). agents max off removes the limit.`;
+            }
             if (!["on", "off"].includes(args[0]))
-                return "Usage: agents on|off";
+                return "Usage: agents on|off|max <n>";
             cfg.orchestrate = args[0] === "on";
             saveConfig(cfg);
             return `Subagents ${args[0]}.`;

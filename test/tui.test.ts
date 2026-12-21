@@ -67,9 +67,9 @@ async function app() {
       if (enter) stdin.write("\r");
       await sleep(250);
     },
-    async key(seq: string) {
+    async key(seq: string, wait = 250) {
       stdin.write(seq);
-      await sleep(250);
+      await sleep(wait);
     },
     // Wait for a frame that matches (the network answers when it answers), up to 5 s.
     async until(re: RegExp) {
@@ -92,7 +92,7 @@ test("several tasks run at once in tabs; the task list shows each one; Esc stops
   await a.type("slow second");
   await a.key("\x0f"); // Ctrl+O: every task
   let f = a.frame();
-  assert.match(f, /Tasks\s+2 open · 2 working/);
+  assert.match(f, /TASKS\s+2 open\s+\S 2 working/);
   assert.match(f, /1\s+\S\s+working\s+slow first/);
   assert.match(f, /2\s+\S\s+working\s+slow second/);
   await a.key("\x1b"); // close the list
@@ -127,6 +127,17 @@ test("a permission prompt of a background task never takes the keys typed in ano
   a.stop();
 });
 
+test("a long conversation: the oldest message is still reached by scrolling up", async () => {
+  const a = await app();
+  for (let i = 0; i < 25; i++) await a.type(`task number ${i}`);
+  await sleep(500);
+  a.frame();
+  for (let i = 0; i < 120; i++) await a.key("\x1b[5~", 15); // PgUp
+  await sleep(300);
+  assert.match(a.frame(), /› task number 0\b/);
+  a.stop();
+});
+
 test("/models lists the active model and the provider's models; /close closes a tab", async () => {
   const a = await app();
   await a.type("/models");
@@ -137,6 +148,6 @@ test("/models lists the active model and the provider's models; /close closes a 
   await a.type("/close");
   await a.key("\x0f");
   f = a.frame();
-  assert.match(f, /Tasks\s+1 open/);
+  assert.match(f, /TASKS\s+1 open/);
   a.stop();
 });
