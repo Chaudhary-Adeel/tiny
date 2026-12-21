@@ -68,18 +68,17 @@ Pick one way. Every way puts a `tiny` command on your `PATH`; check with `tiny h
 ### From GitHub with npm
 
 ```sh
-npm install -g --install-links --allow-scripts=tiny-harness github:Chaudhary-Adeel/tiny
+npm install -g --install-links github:Chaudhary-Adeel/tiny
 ```
 
 - `--install-links` makes npm copy the package into its global folder. Without it, a global install from git can
   leave `tiny` pointing at a temporary folder that npm has already deleted.
-- `--allow-scripts=tiny-harness` lets the package build itself (`prepare` compiles the TypeScript to `dist/`).
-  npm 11 blocks install scripts in global installs unless you allow them; npm 10 ignores the flag.
+- The compiled `dist/` is committed, so nothing is built during the install: no install scripts, no dev dependencies.
 - A branch or tag: add `#<name>`, for example `github:Chaudhary-Adeel/tiny#v0.1.0`.
 - A private repository: use SSH (your SSH key must be added to GitHub):
 
   ```sh
-  npm install -g --install-links --allow-scripts=tiny-harness git+ssh://git@github.com/Chaudhary-Adeel/tiny.git
+  npm install -g --install-links git+ssh://git@github.com/Chaudhary-Adeel/tiny.git
   ```
 
 ### From GitLab with npm
@@ -88,13 +87,13 @@ The same command works with a GitLab repository. Replace `<namespace>` with your
 
 ```sh
 # gitlab.com, public repository
-npm install -g --install-links --allow-scripts=tiny-harness gitlab:<namespace>/tiny
+npm install -g --install-links gitlab:<namespace>/tiny
 
 # the same, as a full URL (also for a self-hosted GitLab)
-npm install -g --install-links --allow-scripts=tiny-harness git+https://gitlab.com/<namespace>/tiny.git
+npm install -g --install-links git+https://gitlab.com/<namespace>/tiny.git
 
 # private repository: SSH, with your SSH key added to GitLab
-npm install -g --install-links --allow-scripts=tiny-harness git+ssh://git@gitlab.com/<namespace>/tiny.git
+npm install -g --install-links git+ssh://git@gitlab.com/<namespace>/tiny.git
 ```
 
 For a branch or tag, add `#<name>` at the end. Prefer SSH for private repositories: a token written into an HTTPS URL
@@ -148,7 +147,7 @@ npm install -g tiny-harness
 ```sh
 git clone https://github.com/Chaudhary-Adeel/tiny.git
 cd tiny
-npm install          # also builds dist/
+npm install
 npm link             # puts `tiny` on your PATH, pointing at this folder
 ```
 
@@ -174,7 +173,7 @@ docker build -t tiny-harness .
 |---|---|
 | `tiny: command not found` right after a git install | The install was made without `--install-links`. Uninstall and install again with it. |
 | `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` | An old version without the build step is installed. Install again with one of the commands above. |
-| `npm warn install-scripts` and `tiny` fails | npm 11 blocked the build. Add `--allow-scripts=tiny-harness`. |
+| `ENOTEMPTY` or `EPERM ... rmdir` on Windows | A failed earlier install left files that Windows still holds open. Stop any `node`/`tiny` process, close terminals and editors in that folder, delete `%APPDATA%\npm\node_modules\tiny-harness` (restart Windows if it will not go), then install again. |
 | `tiny` is not found on Windows | Make sure npm's global folder (`npm prefix -g`) is on your `PATH`, then open a new terminal. |
 
 ## Quick start
@@ -360,7 +359,7 @@ is `host.docker.internal` from inside: `tiny connect host http://host.docker.int
 npm test          # offline, no network
 npm run eval      # the eval suite against the configured model
 npm run typecheck # strict type check, no output
-npm run build     # compile src/ to dist/ (also runs on npm install)
+npm run compile   # compile src/ to dist/; commit dist/ with any change to src/
 ```
 
 ### Evals
@@ -400,7 +399,7 @@ src/
   browser/browse.ts   tiny browse
   eval/               the eval runner (npm run eval) and the reasoning check
   ui/                 full-screen Ink app (tui), input editor, markdown renderer, one-line tool summaries, history
-dist/                 compiled JavaScript (built, not committed)
+dist/                 compiled JavaScript (committed, so git installs need no build)
 evals/                eval tasks: task.json + files/
 test/                 node:test, no network
 ```
