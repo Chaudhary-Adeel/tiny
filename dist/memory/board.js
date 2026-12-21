@@ -16,9 +16,9 @@ const dir = (root, sub = "") => {
     return d;
 };
 const key = (path) => createHash("sha1").update(path.replace(/\\/g, "/").toLowerCase()).digest("hex").slice(0, 16);
-const same = (a, b) => a.pid === b.pid && a.agent === b.agent;
-const mine = (e, who) => same(e, who) || (who.ownProcess === false && e.pid === who.pid);
-const name = (w) => `${w.agent}${w.pid === process.pid ? "" : ` (session ${w.pid})`}${w.goal ? ` · ${w.goal.slice(0, 60)}` : ""}`;
+const same = (a, b) => a.pid === b.pid && a.agent === b.agent && a.team === b.team; // each app task has its own "main"
+const mine = (e, who) => same(e, who) || (e.pid === who.pid && (who.ownProcess === false || (who.team !== undefined && e.team === who.team)));
+const name = (w) => `${w.agent}${w.team && w.agent === "main" ? ` of task ${w.team}` : ""}${w.pid === process.pid ? "" : ` (session ${w.pid})`}${w.goal ? ` · ${w.goal.slice(0, 60)}` : ""}`;
 export function alive(pid) {
     try {
         process.kill(pid, 0);

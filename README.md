@@ -47,6 +47,7 @@ edit, makes the agent verify its changes, stops loops, and keeps the prompt smal
 - **Guards in code, not in the prompt:** syntax check on every edit, a verify gate, a done gate, a trim pass, a doom-loop guard and stuck detection.
 - **Token-saving by design:** a static, cacheable prompt, deduplicated output, outlines instead of huge files, saved long output and compaction.
 - **Long runs:** no step limit, retries with backoff, background commands for servers and builds.
+- **Several tasks at once:** each task in its own tab with its own conversation, folder and model; one list shows them all.
 - **Orchestrator and subagents:** plans split into parallel steps (`solo`, `pair`, `vote`), with file claims so agents never edit the same file.
 - **Shared project memory:** notes and plan status that every agent and every later session can read.
 - **Permission gate:** actions outside the project, dangerous or opaque commands need your approval.
@@ -197,19 +198,43 @@ Full-screen app: answers render as markdown, each tool call is one line (details
 the mouse wheel or PgUp/PgDn scrolls, Esc stops the agent. To select text with the mouse hold Shift while dragging
 (the app reports the wheel to itself, as full-screen terminal apps do).
 
+### Several tasks at once
+
+Every task can run in its own tab, at the same time as the others. Each tab has its own conversation, folder (`/cd`),
+model (`/model`) and agents; a tab bar at the top shows them all once there is more than one.
+
+| Key | Does |
+|---|---|
+| Ctrl+N or `/new [task]` | Open a new task tab (and start the task in it) |
+| Ctrl+O or `/tasks` | The task list: status, last step, folder, model, time and tokens of every task. ↑/↓ choose, Enter opens, `n` new, `s` stops, `x` closes (twice for a running task), Esc back |
+| Alt+1…9, Alt+←/→, `/tab <n>` | Switch tabs (Ctrl+←/→ too, where the terminal reports it) |
+| `/close [n]` | Close a tab; a running task is stopped first |
+| Esc | Stops the agents of the shown tab only; the other tabs keep running |
+| Ctrl+C | Stops the shown tab; with nothing running there, quits (twice when other tabs still work) |
+
+Tab markers: a spinner while it works, `?` when it waits for your permission, `✓` done, `✗` failed, `■` stopped,
+`•` news you have not seen. A permission question only takes keys in its own tab: the status bar says
+`task 2 needs you (Alt+2)`, so typing in one tab can never answer another tab's question. "Always" answers hold for
+every tab until you quit. Tasks in the same folder share the board below: they see each other's file claims.
+
 ### Commands
 
 `tiny help` in a terminal, `/help` in the app.
 
 | Group | Commands |
 |---|---|
-| Session | `tiny`, `tiny run "<task>" [--auto]`, `/clear`, `/cd <folder>`, `/quit`, Esc stops the agent |
+| Session | `tiny`, `tiny run "<task>" [--auto]`, `/new [task]`, `/tasks`, `/tab <n>`, `/close [n]`, `/clear`, `/cd <folder>`, `/quit`, Esc stops the agent |
 | Models | `model [provider:model]`, `models [provider]`, `providers` |
 | Accounts | `login <provider>`, `logout <provider>`, `connect <name> <url> [--key]`, `disconnect <name>` |
 | Agents | `agents [on\|off]` |
 | Safety | `mode [ask\|auto\|deny]` |
 
 Type `/` for the commands: Tab or Enter completes, ↑/↓ choose, and arguments complete too (`/model de` → `deepseek:`).
+
+Models: every model you pick with `/model` is saved (the last 12). `/model` alone shows the active one and the saved
+ones; `/models` shows them too, then asks every provider you can use (signed in, or local) for its models, the ones you
+use first; `/models <provider>` lists all of that provider's models. `/model ` completes your saved models, and after
+`/models` once, the provider's model ids too (`/model ollama:q` → `ollama:qwen2.5-coder:14b`).
 ↑/↓ on the prompt bring back what you typed before, per project and across restarts (`history.txt` in the project's
 folder under `~/.tiny-harness`; API keys are never saved there). While subagents run, ↑/↓ on an empty prompt select one.
 
@@ -287,7 +312,7 @@ of a task; full notes are read on demand with `tiny notes <name>`. Agents add no
 
 ### Several agents in one project
 
-Parallel subagents and several `tiny` sessions in the same folder share a board (outside the project):
+Parallel subagents, the tasks (tabs) of the app and several `tiny` sessions in the same folder share a board (outside the project):
 - **Claims.** An agent that edits a file holds it until its run ends. Another agent that tries to edit it gets
   `Blocked: src/api.js is being changed by s1 · add the endpoint` and works on something else. Claims of a closed
   session are void.

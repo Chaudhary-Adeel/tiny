@@ -22,8 +22,9 @@ export function createGate(opts: {
   mode: () => Mode; // read on every check, so /mode takes effect immediately
   ask: (req: PermissionRequest) => Promise<Answer>;
   onAutoAllow?: (req: PermissionRequest) => void;
+  granted?: Set<string>; // share "always" answers between gates (the app's tasks); default: this gate's own
 }): Gate {
-  const session = new Set<string>(); // reason keys the user said "always" to
+  const session = opts.granted ?? new Set<string>(); // reason keys the user said "always" to
 
   return {
     grants: () => [...session],

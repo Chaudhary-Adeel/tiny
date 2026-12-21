@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { tempDir } from "./helpers.ts";
 import { asCommand, completions, help, runCommand } from "../src/commands.ts";
 import { renderFind, renderMap } from "../src/codemap/query.ts";
-import { loadConfig } from "../src/config.ts";
+import { cacheModels, loadConfig, savedModels } from "../src/config.ts";
 
 const say = (line: string, secret = "") => runCommand(line, async () => secret);
 
@@ -37,7 +37,7 @@ test("model and mode are validated and saved", async () => {
 
 test("help is grouped, aligned and uses the right prefix", () => {
   const tui = help("tui");
-  assert.match(tui, /^Session\n  \/clear/);
+  assert.match(tui, /^Session\n  \/new \[task\]/);
   assert.match(tui, /\n\nAccounts\n  \/login <provider>\s+Save an API key/);
   assert.match(help("cli"), /tiny run "<task>" \[--auto\]/);
   const cols = tui.split("\n").filter((l) => l.startsWith("  /")).map((l) => l.search(/\S+$|\s{2,}\S/));
@@ -89,7 +89,7 @@ test("completion: command names while typing, then the arguments it knows", () =
   const values = (line: string) => completions(line, providers).map((c) => c.value);
   assert.deepEqual(values("/mo"), ["/model ", "/models ", "/mode "]);
   assert.match(completions("/lo", providers)[0].hint, /^\/login <provider>\s+Save an API key/);
-  assert.deepEqual(values("/cl"), ["/clear"]); // no argument: no trailing space
+  assert.deepEqual(values("/cl"), ["/close ", "/clear"]); // no argument: no trailing space
   assert.deepEqual(values("/clear"), []); // typed in full
   assert.deepEqual(values("/model de"), ["/model deepseek:"]);
   assert.deepEqual(values("/login o"), ["/login ollama", "/login openai"]);
@@ -107,4 +107,29 @@ test("input history: per project, survives a restart, no blanks or repeats", asy
   assert.deepEqual(h, ["fix the bug", "/model deepseek:deepseek-flash"]);
   assert.deepEqual(loadHistory(root), h); // read back after a "restart"
   assert.deepEqual(loadHistory(tempDir("other-project")), []);
+});
+
+test("/model remembers the models you pick; /model and /models list them, the active one marked", async () => {
+  await say("model ollama:first-model");
+  await say("model openai:second-model");
+  assert.deepEqual(savedModels(loadConfig()).slice(0, 2), ["openai:second-model", "ollama:first-model"]);
+  const shown = await say("model");
+  assert.match(shown, /Current model: openai:second-model/);
+  assert.match(shown, /● openai:second-model  \(not logged in\)/);
+  assert.match(shown, /◦ ollama:first-model/);
+  const all = await say("models"); // ollama is not running here: reported, the saved list still shown
+  assert.match(all, /Saved models[\s\S]*● openai:second-model[\s\S]*◦ ollama:first-model/);
+  assert.match(all, /✗ ollama/);
+  assert.match(all, /Not signed in: .*openai/);
+  assert.match(await say("models nowhere"), /Unknown provider/);
+});
+
+test("completion: /model offers saved models first, then ids the provider listed last time", () => {
+  cacheModels("ollama", ["qwen2.5-coder:14b", "qwen2.5-coder:7b", "llama3:8b"]);
+  const providers = ["ollama", "openai"];
+  const saved = ["openai:gpt-x", "ollama:llama3:8b"];
+  const values = (line: string) => completions(line, providers, saved, (p) => (p === "ollama" ? ["qwen2.5-coder:14b", "qwen2.5-coder:7b", "llama3:8b"] : [])).map((c) => c.value);
+  assert.deepEqual(values("/model "), ["/model openai:gpt-x", "/model ollama:llama3:8b", "/model ollama:", "/model openai:"]);
+  assert.deepEqual(values("/model ollama:q"), ["/model ollama:qwen2.5-coder:14b", "/model ollama:qwen2.5-coder:7b"]);
+  assert.match(completions("/model ", providers, saved)[0].hint, /\(active\)/);
 });

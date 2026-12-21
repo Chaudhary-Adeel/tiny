@@ -32,6 +32,7 @@ export type OrchestratorDeps = {
   emit: (e: AgentEvent) => void;
   inbox?: (id: string) => string[]; // messages the user typed to a step while it runs
   background?: Background; // set: run_plan returns at once and the plan reports when it is done
+  team?: string; // the app task that owns this plan: its subagents are its team on the board
 };
 
 // Plans that run while the main agent stays free (the app). Without it (tiny run, evals) run_plan waits.
@@ -125,7 +126,7 @@ export function parseSteps(raw: unknown): Step[] | string {
 type Outcome = { status: AgentStatus; summary: string; changes: Change[] };
 
 async function runPlan(steps: Step[], ctx: ToolCtx, deps: OrchestratorDeps, planId: string): Promise<string> {
-  const key = (s: Step) => (planId ? `${planId}/${s.id}` : s.id); // unique across plans running at once
+  const key = (s: Step) => [deps.team, planId, s.id].filter(Boolean).join("/"); // unique across plans and tasks running at once
   const out = new Map<string, Outcome>(steps.map((s) => [s.id, { status: "waiting", summary: "", changes: [] }]));
   const tree = (s: Step, status: AgentStatus, activity?: string) => {
     out.get(s.id)!.status = status;
@@ -201,10 +202,10 @@ async function worker(task: string, ctx: ToolCtx, deps: OrchestratorDeps, activi
   return { ...result, once };
 }
 
-const whoFor = (s: Step): Who => ({ pid: process.pid, agent: s.key ?? s.id, goal: s.goal });
+const whoFor = (s: Step, team?: string): Who => ({ pid: process.pid, agent: s.key ?? s.id, goal: s.goal, ...(team && { team }) });
 
-function taskFor(s: Step, root: string, feedback = ""): string {
-  const memory = [projectRules(root), memoryContext(root), boardSummary(root, whoFor(s))].filter(Boolean).join("\n\n");
+function taskFor(s: Step, root: string, feedback = "", team?: string): string {
+  const memory = [projectRules(root), memoryContext(root), boardSummary(root, whoFor(s, team))].filter(Boolean).join("\n\n");
   return [
     `Task (step ${s.id}): ${s.goal}`,
     s.check ? `Done when this command exits 0: ${s.check}` : "Done when the goal is met; verify it yourself with a command.",
@@ -227,7 +228,7 @@ async function solo(s: Step, ctx: ToolCtx, deps: OrchestratorDeps, activity: (a:
   let feedback = "";
   const changes: Change[] = [];
   for (let attempt = 1; attempt <= SOLO_ATTEMPTS; attempt++) {
-    const w = await worker(taskFor(s, ctx.root, feedback), ctx, deps, activity, { id: s.key ?? s.id, role: attempt > 1 ? `worker · attempt ${attempt}` : "worker", who: whoFor(s) });
+    const w = await worker(taskFor(s, ctx.root, feedback, deps.team), ctx, deps, activity, { id: s.key ?? s.id, role: attempt > 1 ? `worker · attempt ${attempt}` : "worker", who: whoFor(s, deps.team) });
     changes.push(...w.changes);
     const c = await check(s, ctx);
     if (w.ok && c.ok) return { status: "done", summary: w.text, changes };
@@ -242,7 +243,7 @@ async function pair(s: Step, ctx: ToolCtx, deps: OrchestratorDeps, activity: (a:
   let feedback = "";
   const changes: Change[] = [];
   for (let round = 1; round <= PAIR_ROUNDS; round++) {
-    const w = await worker(taskFor(s, ctx.root, feedback), ctx, deps, (a) => activity(`coder · ${a}`), { id: s.key ?? s.id, role: `coder · round ${round}`, who: whoFor(s) });
+    const w = await worker(taskFor(s, ctx.root, feedback, deps.team), ctx, deps, (a) => activity(`coder · ${a}`), { id: s.key ?? s.id, role: `coder · round ${round}`, who: whoFor(s, deps.team) });
     changes.push(...w.changes);
     const c = await check(s, ctx);
     const files = [...new Set(changes.map((x) => x.path))];
@@ -319,7 +320,7 @@ async function vote(s: Step, ctx: ToolCtx, deps: OrchestratorDeps, activity: (a:
         }
         await git(wt, ["add", "-A"]);
         await git(wt, ["commit", "-q", "--no-verify", "--allow-empty", "-m", "tiny vote base"]);
-        const w = await worker(taskFor(s, ctx.root), ctx, deps, (a) => activity(`#${i + 1} · ${a}`), { id: s.key ?? s.id, role: `attempt #${i + 1}`, root: work, memoryRoot: ctx.root, gate: noDanger(ctx.gate) });
+        const w = await worker(taskFor(s, ctx.root, "", deps.team), ctx, deps, (a) => activity(`#${i + 1} · ${a}`), { id: s.key ?? s.id, role: `attempt #${i + 1}`, root: work, memoryRoot: ctx.root, gate: noDanger(ctx.gate) });
         const c = await check(s, ctx, work);
         await git(wt, ["add", "-A"]);
         const patch = (await git(wt, ["diff", "--cached", "--binary", "HEAD"])).out;

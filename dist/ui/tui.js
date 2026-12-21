@@ -1,4 +1,5 @@
-// Full-screen terminal app (alternate screen, like vim): header, conversation, input, status bar.
+// Full-screen terminal app (alternate screen, like vim): task tabs, conversation, input, status bar.
+// Several tasks run at once, each in its own tab with its own conversation; Ctrl+O lists them all.
 // Design rules: one line per tool call, details only when something fails, markdown rendered, nothing else on screen.
 import { EventEmitter } from "node:events";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -9,7 +10,7 @@ import { basename, resolve } from "node:path";
 import { Box, measureElement, render, Text, useApp, useInput, useWindowSize } from "ink";
 import { createElement as h, useEffect, useRef, useState } from "react";
 import { asCommand, COMMAND_NAMES, completions, runCommand } from "../commands.js";
-import { allProviders, loadConfig, resolveModel } from "../config.js";
+import { allProviders, cachedModels, loadConfig, resolveModel, savedModels } from "../config.js";
 import { namedRepo, runTurn, sessionFor } from "../core/run.js";
 import { toNative } from "../safety/analyze.js";
 import { createGate } from "../safety/permissions.js";
@@ -26,8 +27,8 @@ let nextId = 0;
 const wheel = new EventEmitter(); // mouse wheel: +1 up, -1 down
 const k = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 const changesText = (cs) => cs.map((c) => (c.via ? `${c.path} (via bash)` : `${c.path} +${c.added} −${c.removed}`)).join(", ");
-function Welcome() {
-    return h(Box, { flexGrow: 1, flexDirection: "column", alignItems: "center", justifyContent: "center" }, h(Text, { backgroundColor: ACCENT, color: "black", bold: true }, ` Tiny Harness (v${PKG.version}) · ${PKG.author} `), h(Text, { bold: true }, "What are we building today?"), h(Text, { dimColor: true }, "Describe a change, or type /help"), h(Text, { dimColor: true }, `${PKG.homepage}`), SHELL.name === "powershell"
+function Welcome({ tabs }) {
+    return h(Box, { flexGrow: 1, flexDirection: "column", alignItems: "center", justifyContent: "center" }, h(Text, { backgroundColor: ACCENT, color: "black", bold: true }, ` Tiny Harness (v${PKG.version}) · ${PKG.author} `), h(Text, { bold: true }, "What are we building today?"), h(Text, { dimColor: true }, "Describe a change, or type /help"), h(Text, { dimColor: true }, tabs > 1 ? "A new task tab: it runs alongside the others" : "Ctrl+N: another task alongside this one · Ctrl+O: all tasks"), h(Text, { dimColor: true }, `${PKG.homepage}`), SHELL.name === "powershell"
         ? h(Box, { marginTop: 1 }, h(Text, { color: "yellow" }, "Git Bash not found: the agent will use PowerShell. Set TINY_SHELL to a bash.exe to change that."))
         : null);
 }
@@ -91,25 +92,127 @@ function AgentPanel({ rows, frame, selected, viewing }) {
         return doing ? [row, doing] : [row];
     }), active.length && !viewing ? h(Text, { dimColor: true }, "↑↓ select · enter to watch · type to message it") : null);
 }
+const working = (c) => c.running || c.plans.size > 0;
+const titleOf = (task) => oneLine(task).slice(0, 60);
+// The one-glance state of a task, for its tab and the task list.
+function chatState(c, asking, frame) {
+    if (asking)
+        return { icon: "?", color: "yellow", label: "needs you" };
+    if (c.running)
+        return { icon: SPIN[frame], color: ACCENT, label: "working" };
+    if (c.plans.size)
+        return { icon: SPIN[frame], color: ACCENT, label: "agents" };
+    if (c.state === "error")
+        return { icon: "✗", color: "red", label: "failed" };
+    if (c.state === "stopped")
+        return { icon: "■", color: "gray", label: "stopped" };
+    if (c.state === "done")
+        return { icon: "✓", color: "green", label: "done" };
+    return { icon: "·", color: "gray", label: c.items.length ? "idle" : "new" };
+}
+const elapsed = (c) => (c.started ? clock((working(c) ? Date.now() : (c.ended ?? Date.now())) - c.started) : "");
+const tokensOf = (c) => c.session.usage.input + c.session.usage.output;
+// One line of tabs, shown once there is more than one task. Titles shrink to fit the width.
+function TabBar({ chats, current, frame, asking, width }) {
+    const room = Math.max(6, Math.floor((width - 2) / chats.length) - 6);
+    return h(Box, { paddingX: 1, flexShrink: 0 }, ...chats.map((c, i) => {
+        const st = chatState(c, asking.has(c), frame);
+        const on = c === current;
+        const title = (c.title || "new task").slice(0, room);
+        return h(Box, { key: c.n, marginRight: 1, flexShrink: 0 }, h(Text, { backgroundColor: on ? ACCENT : undefined, color: on ? "black" : undefined, bold: on || c.unread, dimColor: !on && !c.unread && !asking.has(c) }, ` ${i + 1} `, h(Text, { color: on ? "black" : st.color }, st.icon), ` ${title}${c.unread && !on ? " •" : ""} `));
+    }), h(Box, { flexGrow: 1 }), h(Text, { dimColor: true }, "^O tasks · ^N new"));
+}
+// Every task at once: what it is doing, where, with which model, for how long. Manage them from here.
+function TaskList({ chats, current, sel, frame, asking, confirm }) {
+    const states = chats.map((c) => chatState(c, asking.has(c), frame));
+    const count = (l) => states.filter((s) => s.label === l).length;
+    const summary = [
+        count("working") + count("agents") && `${count("working") + count("agents")} working`,
+        count("needs you") && `${count("needs you")} need you`,
+        count("done") && `${count("done")} done`,
+        count("failed") && `${count("failed")} failed`,
+    ].filter(Boolean).join(" · ");
+    const fixed = (width, child) => h(Box, { width, flexShrink: 0 }, child);
+    return h(Box, { flexDirection: "column", flexGrow: 1, paddingX: 1 }, h(Box, { marginBottom: 1 }, h(Text, { backgroundColor: ACCENT, color: "black", bold: true }, " Tasks "), h(Text, { dimColor: true }, `  ${chats.length} open${summary ? ` · ${summary}` : ""}`)), ...chats.flatMap((c, i) => {
+        const st = states[i];
+        const on = i === sel;
+        const last = c.running ? oneLine(c.activeTool) || `thinking · step ${c.step}` : lastLine(c);
+        const agents = [...c.agents.values()].filter((r) => r.status === "running").length;
+        return [
+            h(Box, { key: `${c.n}` }, fixed(2, h(Text, { color: ACCENT }, on ? "›" : " ")), fixed(3, h(Text, { bold: true, inverse: on }, `${i + 1}`)), fixed(2, h(Text, { color: st.color }, st.icon)), fixed(11, h(Text, { color: st.color }, st.label)), h(Box, { flexGrow: 1, flexShrink: 1 }, h(Text, { bold: c === current || c.unread, wrap: "truncate-end" }, c.title || "new task")), h(Box, { flexShrink: 0, marginLeft: 2 }, h(Text, { dimColor: true }, [
+                basename(c.root),
+                c.model.length > 28 ? `${c.model.slice(0, 27)}…` : c.model,
+                agents ? `${agents} agents` : "",
+                elapsed(c),
+                tokensOf(c) ? `${k(tokensOf(c))} tok` : "",
+            ].filter(Boolean).join(" · ")))),
+            last ? h(Box, { key: `${c.n}-l`, paddingLeft: 18 }, h(Text, { dimColor: true, wrap: "truncate-end" }, `└ ${last}`)) : null,
+        ];
+    }), h(Box, { flexGrow: 1 }), confirm !== null
+        ? h(Text, { color: "yellow" }, `Task ${chats.findIndex((c) => c.n === confirm) + 1} is still working. Press x again to stop and close it.`)
+        : null, h(Text, { dimColor: true }, "↑↓ choose · enter open · n new · s stop · x close · 1-9 open · esc back"));
+}
+function lastLine(c) {
+    const it = [...c.items].reverse().find((x) => x.kind !== "help");
+    if (!it)
+        return "";
+    return it.kind === "tool" ? `${it.ok ? "✓" : "✗"} ${it.name} ${it.target}` : oneLine(it.text).slice(0, 200);
+}
 function App({ start }) {
-    const [root, setRoot] = useState(start); // /cd changes it
     const { exit } = useApp();
     const { columns, rows } = useWindowSize();
-    const [items, setItems] = useState([]);
-    const [live, setLive] = useState("");
-    const [activeTool, setActiveTool] = useState("");
+    const [cfg, setCfg] = useState(loadConfig); // lazy: read once, not on every render
+    const cfgRef = useRef(cfg);
+    cfgRef.current = cfg;
+    // The permission mode lives here, not in the config file: only the user's /mode changes it, so an agent
+    // that rewrites the config (or runs `tiny mode auto` some other way) cannot widen its own permissions.
+    const modeRef = useRef(cfg.permissionMode);
+    // "always" answers hold for every task until you quit.
+    const [granted] = useState(() => new Set());
+    // Permission prompts queue up: tasks and their subagents may ask at the same time; each gets its own answer.
+    const approvals = useRef([]);
+    const [, setTick] = useState(0);
+    const bump = () => setTick((t) => t + 1);
+    const [frame, setFrame] = useState(0);
+    const seq = useRef(0);
+    const makeChat = (root, c = cfgRef.current) => {
+        const n = ++seq.current;
+        const chat = {
+            n, tag: `t${n}`, title: "", root, model: c.model, session: sessionFor(root, c), gate: null,
+            items: [], live: "", activeTool: "", step: 0, running: false, state: "idle", agents: new Map(), transcripts: new Map(),
+            inbox: new Map(), abort: null, planAbort: new AbortController(), planSeq: 0, plans: new Set(), viewing: null, selected: 0,
+            history: loadHistory(root), draft: "", warned: "", unread: false, autoAllowed: 0, closed: false,
+        };
+        chat.gate = createGate({
+            mode: () => modeRef.current,
+            granted,
+            ask: (req) => new Promise((resolve) => {
+                if (chat.closed || (chat.abort?.signal.aborted && !chat.plans.size))
+                    return resolve("deny");
+                approvals.current.push({ chat, req, resolve });
+                bump();
+            }),
+            onAutoAllow: () => void chat.autoAllowed++, // counted in the status bar, not listed: auto mode means "don't bother me"
+        });
+        return chat;
+    };
+    const [chats] = useState(() => [makeChat(start)]); // mutated in place; the tick redraws
+    const [curN, setCurN] = useState(chats[0].n);
+    const chat = chats.find((c) => c.n === curN) ?? chats[0];
+    const current = useRef(chat);
+    current.current = chat;
     const [input, setInput] = useState("");
     const [prompt, setPrompt] = useState({ kind: "input" });
-    const [busy, setBusy] = useState(false);
-    const [step, setStep] = useState(0);
-    const [frame, setFrame] = useState(0);
+    const [commandBusy, setCommandBusy] = useState(false); // a slash command is running (it may ask for a key)
     const [scroll, setScroll] = useState(0); // lines hidden below the bottom edge (0 = following the newest)
-    const warned = useRef(""); // the last task warned about naming another repository
-    const [history, setHistory] = useState(() => loadHistory(start));
     const [hist, setHist] = useState(-1); // how far back ↑ has gone; -1: not browsing history
     const draft = useRef(""); // what was typed before ↑, restored by ↓
     const [inputKey, setInputKey] = useState(0); // remounts the input so the cursor lands at the end of recalled text
     const [pick, setPick] = useState(0); // highlighted completion
+    const [overview, setOverview] = useState(false); // the task list
+    const [sel, setSel] = useState(0);
+    const [confirmClose, setConfirmClose] = useState(null);
+    const quitArmed = useRef(0); // Ctrl+C with tasks running elsewhere: a second press within 2 s quits
     const setText = (v) => {
         setInput(v);
         setInputKey((n) => n + 1);
@@ -118,107 +221,166 @@ function App({ start }) {
     const viewport = useRef(null);
     const content = useRef(null);
     const maxScroll = useRef(0);
-    const [usage, setUsage] = useState({ input: 0, cached: 0, output: 0 });
-    const [cfg, setCfg] = useState(loadConfig); // lazy: read once, not on every render
-    // Typing a command: what it can complete to (commands are refused while the agent works, so none then).
-    const suggestions = prompt.kind === "input" && !busy ? completions(input, Object.keys(allProviders(cfg))).slice(0, 6) : [];
-    const [firstSession] = useState(() => sessionFor(root, cfg)); // lazy, like cfg
-    const session = useRef(firstSession);
-    // The permission mode lives here, not in the config file: only the user's /mode changes it, so an agent
-    // that rewrites the config (or runs `tiny mode auto` some other way) cannot widen its own permissions.
-    const modeRef = useRef(cfg.permissionMode);
-    // Permission prompts queue up: parallel subagents may ask at the same time; each gets its own answer.
-    const approvals = useRef([]);
-    const [pending, setPending] = useState(null);
-    const syncApprovals = () => setPending(approvals.current[0]?.req ?? null);
-    const denyAll = () => {
-        approvals.current.splice(0).forEach((a) => a.resolve("deny"));
-        syncApprovals();
-    };
-    const agentRunning = useRef(false);
-    const agentsRef = useRef(new Map());
-    const [agents, setAgents] = useState([]);
-    const transcripts = useRef(new Map()); // every subagent's own conversation, for watching it
-    const [viewing, setViewing] = useState(null); // null: the main agent
-    const [selected, setSelected] = useState(0);
-    const inbox = useRef(new Map()); // messages typed while agents work, by agent id ("main")
-    const autoAllowed = useRef(0);
-    const abort = useRef(null);
-    const liveRef = useRef("");
-    // Background plans: they run on while the main agent is free. Esc stops them through their own signal.
-    const planAbort = useRef(new AbortController());
-    const planSeq = useRef(0);
-    const plansRef = useRef(new Set());
-    const [plans, setPlans] = useState(0);
-    // One timer while anything runs: spins the spinner and pushes streamed text at ~12 fps, not per token.
-    const working = busy || plans > 0;
+    const busy = chat.running || commandBusy;
+    // Typing a command: what it can complete to (commands are refused while this tab's agent works, so none then).
+    const suggestions = prompt.kind === "input" && !busy && !overview
+        ? completions(input, Object.keys(allProviders(cfg)), savedModels(cfg), cachedModels).slice(0, 6)
+        : [];
+    // One timer while anything runs in any tab: spins the spinners and redraws streamed text at ~12 fps, not per token.
+    const anyWorking = chats.some(working);
     useEffect(() => {
-        if (!working)
+        if (!anyWorking)
             return;
-        const t = setInterval(() => {
-            setFrame((f) => (f + 1) % SPIN.length);
-            setLive(liveRef.current);
-            setAgents([...agentsRef.current.values()]);
-        }, 80);
+        const t = setInterval(() => setFrame((f) => (f + 1) % SPIN.length), 80);
         return () => clearInterval(t);
-    }, [working]);
+    }, [anyWorking]);
     useEffect(() => {
         const onWheel = (dir) => setScroll((s) => Math.max(0, Math.min(s + dir * 3, maxScroll.current)));
         wheel.on("wheel", onWheel);
         return () => void wheel.off("wheel", onWheel);
     }, []);
-    const add = (item) => {
-        setItems((xs) => [...xs, { ...item, id: nextId++ }]);
+    const add = (c, item) => {
+        c.items.push({ ...item, id: nextId++ });
+        if (c !== current.current)
+            c.unread = true;
+        bump();
     };
-    const flushLive = () => {
-        if (liveRef.current.trim())
-            add({ kind: "assistant", text: liveRef.current.trim() });
-        liveRef.current = "";
-        setLive("");
+    const flushLive = (c) => {
+        if (c.live.trim())
+            add(c, { kind: "assistant", text: c.live.trim() });
+        c.live = "";
     };
-    // One gate per app session, so "always" answers last until you quit.
-    const [gate] = useState(() => createGate({
-        mode: () => modeRef.current,
-        ask: (req) => new Promise((resolve) => {
-            if (abort.current?.signal.aborted)
-                return resolve("deny");
-            approvals.current.push({ req, resolve });
-            syncApprovals();
-        }),
-        onAutoAllow: () => void autoAllowed.current++, // counted in the status bar, not listed: auto mode means "don't bother me"
-    }));
-    const stopAgent = () => {
-        abort.current?.abort();
-        planAbort.current.abort(); // background plans too
-        planAbort.current = new AbortController();
-        denyAll();
+    const queue = (c, id, text) => c.inbox.set(id, [...(c.inbox.get(id) ?? []), text]);
+    const take = (c, id) => {
+        const m = c.inbox.get(id) ?? [];
+        c.inbox.delete(id);
+        return m;
+    };
+    // Deny what a task is still asking: it stopped, or nothing of it runs any more.
+    const denyFor = (c) => {
+        approvals.current = approvals.current.filter((a) => (a.chat === c ? (a.resolve("deny"), false) : true));
+        bump();
+    };
+    const stopChat = (c) => {
+        c.abort?.abort();
+        c.planAbort.abort(); // background plans too
+        c.planAbort = new AbortController();
+        denyFor(c);
+    };
+    // --- tabs ---
+    const show = (c) => {
+        if (c === current.current)
+            return;
+        current.current.draft = input;
+        c.unread = false;
+        current.current = c;
+        setCurN(c.n);
+        setText(c.draft);
+        setHist(-1);
+        setScroll(0);
+    };
+    const openChat = (root = current.current.root) => {
+        const c = makeChat(root);
+        chats.push(c);
+        show(c);
+        return c;
+    };
+    const closeChat = (c) => {
+        stopChat(c);
+        c.closed = true;
+        const i = chats.indexOf(c);
+        if (i < 0)
+            return;
+        chats.splice(i, 1);
+        if (!chats.length)
+            chats.push(makeChat(c.root));
+        if (c === current.current) {
+            const next = chats[Math.min(i, chats.length - 1)];
+            current.current = next;
+            next.unread = false;
+            setCurN(next.n);
+            setText(next.draft);
+            setScroll(0);
+        }
+        setSel((s) => Math.min(s, chats.length - 1));
+        bump();
+    };
+    const quit = () => {
+        chats.forEach(stopChat);
+        exit();
     };
     useInput((ch, key) => {
-        if (approvals.current.length) {
-            const answer = ch === "y" ? "once" : ch === "a" ? "always" : ch === "n" ? "deny" : null;
-            if (key.escape || (key.ctrl && ch === "c"))
-                return stopAgent();
-            if (!answer)
-                return;
-            approvals.current.shift().resolve(answer);
-            syncApprovals();
+        if (key.ctrl && ch === "o") {
+            setOverview((o) => !o);
+            setSel(Math.max(0, chats.indexOf(current.current)));
+            setConfirmClose(null);
             return;
         }
+        if (overview) {
+            const target = chats[sel];
+            if (key.escape)
+                return setOverview(false);
+            if (key.upArrow)
+                return setSel((s) => (s - 1 + chats.length) % chats.length), setConfirmClose(null);
+            if (key.downArrow)
+                return setSel((s) => (s + 1) % chats.length), setConfirmClose(null);
+            if (/^[1-9]$/.test(ch) && chats[Number(ch) - 1])
+                return show(chats[Number(ch) - 1]), setOverview(false);
+            if (key.return && target)
+                return show(target), setOverview(false);
+            if (ch === "n" || (key.ctrl && ch === "n"))
+                return openChat(), setOverview(false);
+            if (ch === "s" && target)
+                return stopChat(target);
+            if (ch === "x" && target) {
+                if (working(target) && confirmClose !== target.n)
+                    return setConfirmClose(target.n);
+                setConfirmClose(null);
+                return closeChat(target);
+            }
+            if (key.ctrl && ch === "c")
+                return quit();
+            return;
+        }
+        // Tabs: work everywhere, also while an agent asks for permission.
+        if (key.ctrl && ch === "n")
+            return void openChat();
+        if (key.meta && /^[1-9]$/.test(ch))
+            return void (chats[Number(ch) - 1] && show(chats[Number(ch) - 1]));
+        if ((key.meta || key.ctrl) && (key.leftArrow || key.rightArrow) && chats.length > 1) {
+            const i = chats.indexOf(current.current);
+            return show(chats[(i + (key.leftArrow ? -1 : 1) + chats.length) % chats.length]);
+        }
+        // Only the shown task's prompt takes keys: what you type in one tab must never answer another tab's question.
+        const first = approvals.current.find((a) => a.chat === current.current);
+        if (first) {
+            const answer = ch === "y" ? "once" : ch === "a" ? "always" : ch === "n" ? "deny" : null;
+            if (key.escape || (key.ctrl && ch === "c"))
+                return stopChat(first.chat);
+            if (!answer)
+                return;
+            approvals.current.splice(approvals.current.indexOf(first), 1);
+            first.resolve(answer);
+            bump();
+            return;
+        }
+        const c = current.current;
+        const active = [...c.agents.values()].filter((r) => r.status === "running").length;
         if (prompt.kind === "input") {
             if (suggestions.length && (key.upArrow || key.downArrow))
                 return setPick((i) => (i + (key.upArrow ? -1 : 1) + suggestions.length) % suggestions.length);
             if (suggestions.length && key.tab)
                 return setText(suggestions[pick].value);
             // ↑/↓ browse what you typed before; with agents running and nothing typed they select an agent instead.
-            const agentsFirst = agents.some((r) => r.status === "running") && !input && hist === -1;
+            const agentsFirst = active > 0 && !input && hist === -1;
             if ((key.upArrow || key.downArrow) && !agentsFirst && !input.includes("\n")) { // multi-line text: the editor moves between its lines
-                if (key.upArrow ? hist >= history.length - 1 : hist === -1)
+                if (key.upArrow ? hist >= c.history.length - 1 : hist === -1)
                     return;
                 if (key.upArrow && hist === -1)
                     draft.current = input;
                 const next = hist + (key.upArrow ? 1 : -1);
                 setHist(next);
-                return setText(next === -1 ? draft.current : history[history.length - 1 - next]);
+                return setText(next === -1 ? draft.current : c.history[c.history.length - 1 - next]);
             }
         }
         const page = Math.max(1, rows - 6);
@@ -226,138 +388,152 @@ function App({ start }) {
             setScroll((s) => Math.min(s + page, maxScroll.current));
         if (key.pageDown)
             setScroll((s) => Math.max(0, s - page));
-        const active = agents.filter((r) => r.status === "running").length;
         if (key.upArrow && active)
-            setSelected((i) => (i - 1 + active) % active);
+            c.selected = (c.selected - 1 + active) % active;
         if (key.downArrow && active)
-            setSelected((i) => (i + 1) % active);
-        if (key.escape && viewing) {
-            setViewing(null); // back to the main agent; Esc again stops the work
+            c.selected = (c.selected + 1) % active;
+        if ((key.upArrow || key.downArrow) && active)
+            bump();
+        if (key.escape && c.viewing) {
+            c.viewing = null; // back to the main agent; Esc again stops the work
             setScroll(0);
-            return;
+            return bump();
         }
-        const anything = agentRunning.current || plansRef.current.size > 0;
-        if (key.escape && anything)
-            stopAgent();
-        if (key.ctrl && ch === "c")
-            anything ? stopAgent() : exit(); // a hung slash command never traps you
+        if (key.escape && working(c))
+            stopChat(c);
+        if (key.ctrl && ch === "c") {
+            if (working(c))
+                return stopChat(c); // a hung slash command never traps you
+            const others = chats.filter(working).length;
+            if (!others || Date.now() - quitArmed.current < 2000)
+                return quit();
+            quitArmed.current = Date.now();
+            add(c, { kind: "notice", text: `${others} task(s) still working in other tabs. Ctrl+C again to stop them and quit.` });
+        }
     });
-    async function runTask(task) {
-        if (agentRunning.current)
-            return void inbox.current.set("main", [...(inbox.current.get("main") ?? []), task]);
-        const c = { ...cfg, permissionMode: modeRef.current };
+    async function runTask(c, task) {
+        if (c.closed)
+            return;
+        if (c.running)
+            return queue(c, "main", task);
+        const conf = { ...cfgRef.current, permissionMode: modeRef.current };
         let model;
         try {
-            model = resolveModel(c);
+            model = resolveModel(conf, c.model);
         }
         catch (e) {
-            return add({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+            return add(c, { kind: "error", text: e instanceof Error ? e.message : String(e) });
         }
-        abort.current = new AbortController();
-        if (!plansRef.current.size) {
-            agentsRef.current.clear(); // nothing in the background: start with a clean panel
-            transcripts.current.clear();
-            setAgents([]);
-            setViewing(null);
-            setSelected(0);
+        c.abort = new AbortController();
+        if (!c.plans.size) {
+            c.agents.clear(); // nothing in the background: start with a clean panel
+            c.transcripts.clear();
+            c.viewing = null;
+            c.selected = 0;
         }
-        setBusy(true);
-        setStep(1);
-        agentRunning.current = true;
+        if (!c.title)
+            c.title = titleOf(task);
+        c.running = true;
+        c.step = 1;
+        c.started = Date.now();
+        c.ended = undefined;
+        bump();
+        let outcome = "done";
         await runTurn({
             ...model,
-            cfg: c,
-            session: session.current,
+            cfg: conf,
+            session: c.session,
             task,
-            gate,
-            signal: abort.current.signal,
-            inbox: (id) => {
-                const m = inbox.current.get(id) ?? [];
-                inbox.current.delete(id);
-                return m;
-            },
-            background,
+            gate: c.gate,
+            signal: c.abort.signal,
+            team: c.tag,
+            inbox: (id) => take(c, id),
+            background: backgroundFor(c),
             onEvent: (e) => {
                 if (e.type === "text")
-                    liveRef.current += e.delta;
+                    c.live += e.delta;
                 else if (e.type === "tool_start") {
-                    flushLive();
-                    setActiveTool(summarizeTool(e.name, e.args, "").target);
+                    flushLive(c);
+                    c.activeTool = summarizeTool(e.name, e.args, "").target;
                 }
                 else if (e.type === "tool_end") {
-                    setActiveTool("");
-                    setStep((n) => n + 1);
-                    add({ kind: "tool", ...summarizeTool(e.name, e.args, e.result) });
+                    c.activeTool = "";
+                    c.step++;
+                    add(c, { kind: "tool", ...summarizeTool(e.name, e.args, e.result) });
                 }
-                else if (e.type === "usage")
-                    setUsage(e.total);
                 else if (e.type === "subagent")
-                    record(e.id, e.role, e.event);
+                    record(c, e.id, e.role, e.event);
                 else if (e.type === "agent") {
-                    const prev = agentsRef.current.get(e.id);
+                    const prev = c.agents.get(e.id);
                     const started = prev?.started ?? (e.status === "running" ? Date.now() : undefined);
                     const ended = ["done", "failed", "skipped"].includes(e.status) ? (prev?.ended ?? Date.now()) : undefined;
-                    agentsRef.current.set(e.id, { ...prev, ...e, started, ended });
+                    c.agents.set(e.id, { ...prev, ...e, started, ended });
                 }
                 else if (e.type === "notice") {
-                    flushLive();
-                    add({ kind: "notice", text: e.text });
+                    flushLive(c);
+                    add(c, { kind: "notice", text: e.text });
                 }
                 else if (e.type === "done") {
-                    flushLive();
+                    flushLive(c);
+                    outcome = e.stoppedBy === "model" ? "done" : e.stoppedBy === "aborted" ? "stopped" : "error";
                     if (e.stoppedBy !== "model")
-                        add({ kind: e.stoppedBy === "error" ? "error" : "notice", text: e.text });
+                        add(c, { kind: e.stoppedBy === "error" ? "error" : "notice", text: e.text });
                     if (e.changes.length)
-                        add({ kind: "info", text: `changed  ${changesText(e.changes)}` });
+                        add(c, { kind: "info", text: `changed  ${changesText(e.changes)}` });
                 }
             },
         });
-        agentRunning.current = false;
-        if (!plansRef.current.size)
-            denyAll();
-        setBusy(false);
-        const leftover = inbox.current.get("main") ?? [];
-        const undelivered = plansRef.current.size ? [] : [...inbox.current.entries()].filter(([id, m]) => id !== "main" && m.length).map(([id]) => id);
-        inbox.current.delete("main");
-        if (!plansRef.current.size)
-            inbox.current.clear();
+        c.running = false;
+        c.activeTool = "";
+        c.state = outcome;
+        c.ended = Date.now();
+        if (c !== current.current)
+            c.unread = true;
+        if (!c.plans.size)
+            denyFor(c);
+        const leftover = c.inbox.get("main") ?? [];
+        const undelivered = c.plans.size ? [] : [...c.inbox.entries()].filter(([id, m]) => id !== "main" && m.length).map(([id]) => id);
+        c.inbox.delete("main");
+        if (!c.plans.size)
+            c.inbox.clear();
         if (undelivered.length)
-            add({ kind: "notice", text: `Not delivered (the agent had finished): message to ${undelivered.join(", ")}` });
+            add(c, { kind: "notice", text: `Not delivered (the agent had finished): message to ${undelivered.join(", ")}` });
+        bump();
         if (leftover.length)
-            await runTask(leftover.join("\n")); // typed after the last step: it becomes the next task
+            await runTask(c, leftover.join("\n")); // typed after the last step: it becomes the next task
     }
-    // run_plan in the app: start, report, and hand the result to the main agent when the plan ends.
-    const background = {
-        next: () => `p${++planSeq.current}`,
+    // run_plan in the app: start, report, and hand the result to the task's main agent when the plan ends.
+    const backgroundFor = (c) => ({
+        next: () => `p${++c.planSeq}`,
         get signal() {
-            return planAbort.current.signal;
+            return c.planAbort.signal;
         },
         start: (id, _steps, result) => {
-            plansRef.current.add(id);
-            setPlans(plansRef.current.size);
-            result.then((r) => planDone(id, r), (e) => planDone(id, `Plan crashed: ${e instanceof Error ? e.message : String(e)}`));
+            c.plans.add(id);
+            bump();
+            result.then((r) => planDone(c, id, r), (e) => planDone(c, id, `Plan crashed: ${e instanceof Error ? e.message : String(e)}`));
         },
-    };
-    function planDone(id, result) {
-        plansRef.current.delete(id);
-        setPlans(plansRef.current.size);
-        for (const key of [...agentsRef.current.keys()])
-            if (key.startsWith(`${id}/`))
-                agentsRef.current.delete(key); // only active agents stay
-        setAgents([...agentsRef.current.values()]);
-        if (!plansRef.current.size)
-            denyAll();
-        add({ kind: "notice", text: `Plan ${id} finished: ${result.split("\n")[0]}` });
+    });
+    function planDone(c, id, result) {
+        c.plans.delete(id);
+        for (const key of [...c.agents.keys()])
+            if (key.startsWith(`${c.tag}/${id}/`))
+                c.agents.delete(key); // only active agents stay
+        if (!working(c))
+            denyFor(c);
+        if (c.closed)
+            return;
+        add(c, { kind: "notice", text: `Plan ${id} finished: ${result.split("\n")[0]}` });
         const message = `[Plan ${id} finished]\n${result}\nReport the outcome to the user briefly, or plan what is left.`;
-        if (agentRunning.current)
-            inbox.current.set("main", [...(inbox.current.get("main") ?? []), message]);
+        if (c.running)
+            queue(c, "main", message);
         else
-            void runTask(message);
+            void runTask(c, message);
     }
     // A subagent's events become its own transcript, in the same shape as the main conversation.
-    function record(id, role, e) {
-        const t = transcripts.current.get(id) ?? { role, items: [], live: "" };
-        transcripts.current.set(id, t);
+    function record(c, id, role, e) {
+        const t = c.transcripts.get(id) ?? { role, items: [], live: "" };
+        c.transcripts.set(id, t);
         const push = (item) => {
             t.items.push({ ...item, id: nextId++ });
             if (t.items.length > MAX_RENDERED)
@@ -389,7 +565,42 @@ function App({ start }) {
                 push({ kind: "notice", text: e.text });
         }
     }
+    // Tab commands work at any time, even while this tab's agent runs. Returns false for other lines.
+    function tabCommand(c, cmd) {
+        const [word, ...rest] = cmd.split(/\s+/);
+        const arg = rest.join(" ").trim();
+        if (word === "quit" || word === "exit")
+            return quit(), true;
+        if (word === "tasks")
+            return setOverview(true), setSel(Math.max(0, chats.indexOf(c))), true;
+        if (word === "new") {
+            const fresh = openChat(c.root);
+            if (arg) {
+                add(fresh, { kind: "user", text: arg });
+                void runTask(fresh, arg);
+            }
+            return true;
+        }
+        if (word === "tab") {
+            const target = chats[Number(arg) - 1];
+            if (target)
+                show(target);
+            else
+                add(c, { kind: "notice", text: `No task ${arg || "?"}. Open tasks: 1-${chats.length} (/tasks lists them).` });
+            return true;
+        }
+        if (word === "close") {
+            const target = arg ? chats[Number(arg) - 1] : c;
+            if (!target)
+                add(c, { kind: "notice", text: `No task ${arg}. Open tasks: 1-${chats.length}.` });
+            else
+                closeChat(target);
+            return true;
+        }
+        return false;
+    }
     async function submit(value) {
+        const c = current.current;
         if (prompt.kind === "secret") {
             prompt.resolve(value);
             setPrompt({ kind: "input" });
@@ -407,78 +618,81 @@ function App({ start }) {
         }
         setText("");
         setHist(-1);
-        setHistory((h) => addHistory(root, h, line));
+        c.history = addHistory(c.root, c.history, line);
         setScroll(0);
-        const active = agents.filter((r) => r.status === "running");
+        const active = [...c.agents.values()].filter((r) => r.status === "running");
         if (!line) {
-            if (active.length && !viewing)
-                setViewing(active[Math.min(selected, active.length - 1)].id); // enter: watch it
-            return;
+            if (active.length && !c.viewing)
+                c.viewing = active[Math.min(c.selected, active.length - 1)].id; // enter: watch it
+            return bump();
         }
         // Watching a running subagent: what you type goes to it, before its next step.
-        if (viewing && agentsRef.current.get(viewing)?.status === "running") {
-            inbox.current.set(viewing, [...(inbox.current.get(viewing) ?? []), line]);
-            transcripts.current.get(viewing)?.items.push({ id: nextId++, kind: "user", text: `${line}   (sent)` });
-            return;
-        }
-        if (busy) {
-            // The main agent is mid-turn: the message reaches it before its next step.
-            if (line.startsWith("/"))
-                return add({ kind: "notice", text: "Commands wait until the main agent finishes its turn (Esc stops it)." });
-            if (!agentRunning.current)
-                return;
-            inbox.current.set("main", [...(inbox.current.get("main") ?? []), line]);
-            add({ kind: "user", text: `${line}   (sent to the running agent)` });
-            return;
+        if (c.viewing && c.agents.get(c.viewing)?.status === "running") {
+            queue(c, c.viewing, line);
+            c.transcripts.get(c.viewing)?.items.push({ id: nextId++, kind: "user", text: `${line}   (sent)` });
+            return bump();
         }
         const command = asCommand(line);
-        if (command === null) {
-            add({ kind: "user", text: line });
-            // The task is about another repository: say so once; sending it again runs it from here anyway.
-            const repo = namedRepo(root, line);
-            if (repo && warned.current !== line) {
-                warned.current = line;
-                return add({ kind: "notice", text: `This task is about ${repo}, outside this project. Type /cd ${repo} first: then permissions, memory and tiny map cover that repository, and commands need no cd. Send the task again to run it from here anyway.` });
-            }
-            return runTask(line);
-        }
-        const cmd = command.trim();
-        if (cmd === "quit" || cmd === "exit")
-            return exit();
-        if (cmd === "cd" || cmd.startsWith("cd ")) {
-            const dir = resolve(root, toNative(cmd.slice(2).trim().replace(/^["']|["']$/g, "") || homedir()));
-            if (!existsSync(dir) || !statSync(dir).isDirectory())
-                return add({ kind: "notice", text: `No such folder: ${dir}` });
-            if (agents.some((r) => r.status === "running" || r.status === "waiting"))
-                return add({ kind: "notice", text: "Agents are still working here: wait for them, or Esc to stop them, then /cd." });
-            setRoot(dir);
-            setHistory(loadHistory(dir));
-            session.current = sessionFor(dir, cfg);
-            agentsRef.current.clear();
-            setAgents([]);
-            setUsage(session.current.usage);
-            return add({ kind: "info", text: `Now working in ${dir} (new conversation).` });
-        }
-        if (cmd === "clear") {
-            session.current = sessionFor(root, cfg);
-            agentsRef.current.clear();
-            setAgents([]);
-            setUsage(session.current.usage);
-            setItems([]);
+        if (command !== null && tabCommand(c, command.trim()))
+            return;
+        if (busy) {
+            // The main agent is mid-turn: the message reaches it before its next step.
+            if (command !== null)
+                return add(c, { kind: "notice", text: `${commandBusy ? "A command is still running." : "Commands wait until this tab's agent finishes its turn (Esc stops it)."} /new opens another task meanwhile.` });
+            if (!c.running)
+                return;
+            queue(c, "main", line);
+            add(c, { kind: "user", text: `${line}   (sent to the running agent)` });
             return;
         }
-        add({ kind: "user", text: line });
-        setBusy(true);
-        const out = await runCommand(cmd, (label) => new Promise((resolve) => setPrompt({ kind: "secret", label, resolve })), "tui", root);
-        add({ kind: cmd === "help" || cmd === "" ? "help" : "info", text: out });
+        if (command === null) {
+            add(c, { kind: "user", text: line });
+            // The task is about another repository: say so once; sending it again runs it from here anyway.
+            const repo = namedRepo(c.root, line);
+            if (repo && c.warned !== line) {
+                c.warned = line;
+                return add(c, { kind: "notice", text: `This task is about ${repo}, outside this project. Type /cd ${repo} first (or /new then /cd for a separate task): then permissions, memory and tiny map cover that repository. Send the task again to run it from here anyway.` });
+            }
+            return runTask(c, line);
+        }
+        const cmd = command.trim();
+        if (cmd === "cd" || cmd.startsWith("cd ")) {
+            const dir = resolve(c.root, toNative(cmd.slice(2).trim().replace(/^["']|["']$/g, "") || homedir()));
+            if (!existsSync(dir) || !statSync(dir).isDirectory())
+                return add(c, { kind: "notice", text: `No such folder: ${dir}` });
+            if (working(c))
+                return add(c, { kind: "notice", text: "Agents are still working in this tab: wait for them, or Esc to stop them, then /cd. Or /new for another task." });
+            c.root = dir;
+            c.history = loadHistory(dir);
+            c.session = sessionFor(dir, cfgRef.current);
+            c.agents.clear();
+            return add(c, { kind: "info", text: `Now working in ${dir} (new conversation).` });
+        }
+        if (cmd === "clear") {
+            if (working(c))
+                return add(c, { kind: "notice", text: "Agents are still working in this tab: Esc stops them first." });
+            c.session = sessionFor(c.root, cfgRef.current);
+            c.agents.clear();
+            c.items = [];
+            c.title = "";
+            c.state = "idle";
+            c.started = undefined;
+            return bump();
+        }
+        add(c, { kind: "user", text: line });
+        setCommandBusy(true);
+        const out = await runCommand(cmd, (label) => new Promise((resolve) => setPrompt({ kind: "secret", label, resolve })), "tui", c.root);
+        add(c, { kind: cmd === "help" || cmd === "" ? "help" : "info", text: out });
         const fresh = loadConfig();
         const mode = /^mode\s+(ask|auto|deny)\b/.exec(cmd);
         if (mode)
             modeRef.current = mode[1];
-        if (/^agents (on|off)/.test(cmd))
-            session.current = sessionFor(root, fresh); // the role changes the system prompt
+        if (/^agents (on|off)/.test(cmd) && !working(c))
+            c.session = sessionFor(c.root, fresh); // the role changes the system prompt
+        if (/^model\s+\S/.test(cmd) && out.startsWith("Model set"))
+            c.model = fresh.model; // this tab and new ones; running tabs keep theirs
         setCfg({ ...fresh, permissionMode: modeRef.current });
-        setBusy(false);
+        setCommandBusy(false);
     }
     // Measure after each frame: how far up can we scroll?
     useEffect(() => {
@@ -488,32 +702,42 @@ function App({ start }) {
         if (scroll > maxScroll.current)
             setScroll(maxScroll.current);
     });
-    const watched = viewing ? transcripts.current.get(viewing) : undefined;
-    const watchedRow = viewing ? agents.find((r) => r.id === viewing) : undefined;
-    const shown = watched ? watched.items : items;
+    const asking = new Set(approvals.current.map((a) => a.chat));
+    const pending = approvals.current.find((a) => a.chat === chat);
+    const waitingElsewhere = chats.filter((c) => c !== chat && asking.has(c)).map((c) => chats.indexOf(c) + 1);
+    const agentRows = [...chat.agents.values()];
+    const watched = chat.viewing ? chat.transcripts.get(chat.viewing) : undefined;
+    const watchedRow = chat.viewing ? chat.agents.get(chat.viewing) : undefined;
+    const shown = watched ? watched.items : chat.items;
     const visible = shown.slice(-MAX_RENDERED);
-    const liveText = watched ? watched.live : live;
+    const liveText = watched ? watched.live : chat.live;
     // The viewport takes the space left over and clips; the content is pinned to its bottom and shifted down by
     // `scroll` lines to reveal older text. Input and status bar can never be pushed off screen.
-    const conversation = items.length === 0 && !working
-        ? h(Welcome)
-        : h(Box, { flexGrow: 1, flexShrink: 1, flexBasis: 0, flexDirection: "column" }, viewing
-            ? h(Box, { paddingX: 1 }, h(Text, { backgroundColor: ACCENT, color: "black", bold: true }, ` ${watchedRow?.name ?? viewing.split("/").pop()} `), h(Text, { color: STRATEGY[watchedRow?.strategy ?? ""] ?? "gray" }, ` ${watchedRow?.strategy ?? ""}`), h(Text, { dimColor: true }, ` · ${watched?.role ?? ""}${watchedRow && watchedRow.status !== "running" ? ` · ${watchedRow.status}` : ""}`), h(Box, { flexGrow: 1 }), h(Text, { dimColor: true }, "esc: back to main"))
-            : null, h(Box, { ref: viewport, flexGrow: 1, flexShrink: 1, flexBasis: 0, flexDirection: "column", justifyContent: "flex-end", overflow: "hidden", paddingX: 1 }, h(Box, { ref: content, flexShrink: 0, flexDirection: "column", marginBottom: -scroll }, ...visible.map((it) => h(ItemView, { key: it.id, it })), liveText ? h(Box, { marginTop: 1, marginLeft: 2 }, markdown(liveText)) : null, busy && !viewing
-            ? h(Box, { marginTop: 1, marginLeft: 2 }, h(Text, { color: ACCENT }, `${SPIN[frame]} `), h(Text, { dimColor: true, wrap: "truncate-end" }, oneLine(activeTool) || `thinking · step ${step}`), h(Text, { dimColor: true }, "   esc to stop"))
-            : null)));
+    const conversation = overview
+        ? h(TaskList, { chats, current: chat, sel, frame, asking, confirm: confirmClose })
+        : chat.items.length === 0 && !working(chat)
+            ? h(Welcome, { tabs: chats.length })
+            : h(Box, { flexGrow: 1, flexShrink: 1, flexBasis: 0, flexDirection: "column" }, chat.viewing
+                ? h(Box, { paddingX: 1 }, h(Text, { backgroundColor: ACCENT, color: "black", bold: true }, ` ${watchedRow?.name ?? chat.viewing.split("/").pop()} `), h(Text, { color: STRATEGY[watchedRow?.strategy ?? ""] ?? "gray" }, ` ${watchedRow?.strategy ?? ""}`), h(Text, { dimColor: true }, ` · ${watched?.role ?? ""}${watchedRow && watchedRow.status !== "running" ? ` · ${watchedRow.status}` : ""}`), h(Box, { flexGrow: 1 }), h(Text, { dimColor: true }, "esc: back to main"))
+                : null, h(Box, { ref: viewport, flexGrow: 1, flexShrink: 1, flexBasis: 0, flexDirection: "column", justifyContent: "flex-end", overflow: "hidden", paddingX: 1 }, h(Box, { ref: content, flexShrink: 0, flexDirection: "column", marginBottom: -scroll }, ...visible.map((it) => h(ItemView, { key: it.id, it })), liveText ? h(Box, { marginTop: 1, marginLeft: 2 }, markdown(liveText)) : null, chat.running && !chat.viewing
+                ? h(Box, { marginTop: 1, marginLeft: 2 }, h(Text, { color: ACCENT }, `${SPIN[frame]} `), h(Text, { dimColor: true, wrap: "truncate-end" }, oneLine(chat.activeTool) || `thinking · step ${chat.step}`), h(Text, { dimColor: true }, "   esc to stop"))
+                : null)));
     const bottom = pending
-        ? h(ApprovalBox, { req: pending, more: approvals.current.length - 1 })
-        : h(Box, { flexDirection: "column" }, h(Text, { color: prompt.kind === "secret" ? "yellow" : "gray", dimColor: prompt.kind !== "secret" }, "─".repeat(Math.max(0, columns))), h(Box, { paddingX: 1 }, h(Text, { color: prompt.kind === "secret" ? "yellow" : ACCENT, bold: true }, prompt.kind === "secret" ? `${prompt.label}` : "› "), h(Editor, {
-            key: inputKey, root,
-            value: input, onChange: (v) => { setInput(v); setPick(0); setHist(-1); }, onSubmit: submit,
-            onNotice: (text) => add({ kind: "notice", text }),
-            mask: prompt.kind === "secret" ? "•" : undefined,
-            placeholder: prompt.kind === "secret" ? "" : viewing ? `Message ${watchedRow?.name ?? "this agent"}…` : busy ? "Type to message the agent, Esc to stop" : plans ? "Agents are working in the background. Ask anything, Esc stops them" : "Type a task or /help",
-        })), ...suggestions.map((s, i) => h(Text, { key: s.value, color: i === pick ? ACCENT : undefined, dimColor: i !== pick }, `   ${s.hint}`)), suggestions.length ? h(Text, { dimColor: true }, "   tab or enter to complete · ↑↓ choose") : null);
+        ? h(ApprovalBox, { req: pending.req, more: approvals.current.filter((a) => a.chat === chat).length - 1 })
+        : overview
+            ? null
+            : h(Box, { flexDirection: "column" }, h(Text, { color: prompt.kind === "secret" ? "yellow" : "gray", dimColor: prompt.kind !== "secret" }, "─".repeat(Math.max(0, columns))), h(Box, { paddingX: 1 }, h(Text, { color: prompt.kind === "secret" ? "yellow" : ACCENT, bold: true }, prompt.kind === "secret" ? `${prompt.label}` : "› "), h(Editor, {
+                key: `${chat.n}-${inputKey}`, root: chat.root,
+                value: input, onChange: (v) => { setInput(v); setPick(0); setHist(-1); }, onSubmit: submit,
+                onNotice: (text) => add(chat, { kind: "notice", text }),
+                mask: prompt.kind === "secret" ? "•" : undefined,
+                placeholder: prompt.kind === "secret" ? "" : chat.viewing ? `Message ${watchedRow?.name ?? "this agent"}…` : chat.running ? "Type to message the agent, Esc to stop, Ctrl+N for another task" : chat.plans.size ? "Agents are working in the background. Ask anything, Esc stops them" : "Type a task or /help",
+            })), ...suggestions.map((s, i) => h(Text, { key: s.value, color: i === pick ? ACCENT : undefined, dimColor: i !== pick }, `   ${s.hint}`)), suggestions.length ? h(Text, { dimColor: true }, "   tab or enter to complete · ↑↓ choose") : null);
+    const usage = chat.session.usage;
     const tokens = usage.input + usage.output ? `${k(usage.input + usage.output)} tokens${usage.cached ? ` · ${Math.round((usage.cached / usage.input) * 100)}% cached` : ""}` : "";
-    const status = h(Box, { paddingX: 1 }, h(Text, { dimColor: true }, `${basename(root)} · ${cfg.model} · ${cfg.permissionMode}${autoAllowed.current ? ` (${autoAllowed.current} allowed)` : ""}${cfg.orchestrate ? " · agents" : ""}`), h(Box, { flexGrow: 1 }), h(Text, { dimColor: true }, scroll ? `↓ ${scroll} lines below · scroll down or PgDn` : tokens));
-    return h(Box, { flexDirection: "column", width: columns, height: rows }, conversation, agents.some((r) => r.status === "running") ? h(AgentPanel, { rows: agents, frame, selected, viewing }) : null, bottom, status);
+    const elsewhere = chats.filter((c) => c !== chat && working(c)).length;
+    const status = h(Box, { paddingX: 1 }, h(Text, { dimColor: true }, `${basename(chat.root)} · ${chat.model} · ${cfg.permissionMode}${chat.autoAllowed ? ` (${chat.autoAllowed} allowed)` : ""}${cfg.orchestrate ? " · agents" : ""}`), elsewhere && chats.length > 1 ? h(Text, { color: ACCENT }, `  ${elsewhere} more working`) : null, waitingElsewhere.length ? h(Text, { color: "yellow", bold: true }, `  task ${waitingElsewhere.join(", ")} needs you (Alt+${waitingElsewhere[0]})`) : null, h(Box, { flexGrow: 1 }), h(Text, { dimColor: true }, scroll ? `↓ ${scroll} lines below · scroll down or PgDn` : tokens));
+    return h(Box, { flexDirection: "column", width: columns, height: rows }, chats.length > 1 && !overview ? h(TabBar, { chats, current: chat, frame, asking, width: columns }) : null, conversation, !overview && agentRows.some((r) => r.status === "running") ? h(AgentPanel, { rows: agentRows, frame, selected: chat.selected, viewing: chat.viewing }) : null, bottom, status);
 }
 const MOUSE_ON = "\x1b[?1000h\x1b[?1006h"; // report wheel and clicks, SGR encoding
 const MOUSE_OFF = "\x1b[?1000l\x1b[?1006l";
@@ -551,8 +775,11 @@ export function startTui(root, io = {}) {
         stdout.write(MOUSE_ON);
         const off = () => stdout.write(MOUSE_OFF);
         app.waitUntilExit().then(off, off);
-        if (stdout === process.stdout)
+        if (stdout === process.stdout) {
             process.on("exit", off);
+            // Quitting stops every task; a request or a shell that does not end at once must not keep the terminal.
+            app.waitUntilExit().then(() => setTimeout(() => process.exit(process.exitCode ?? 0), 1500).unref());
+        }
     }
     return app;
 }

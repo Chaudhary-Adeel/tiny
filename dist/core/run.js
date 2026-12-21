@@ -26,13 +26,15 @@ export const sessionFor = (root, cfg) => newSession(root, cfg.orchestrate ? orch
 export async function runTurn(o) {
     const { cfg, session } = o;
     // The orchestrator learns about its own subagents from run_plan; it only needs news from other sessions.
-    const who = { pid: process.pid, agent: "main", ...(cfg.orchestrate && { ownProcess: false }) };
+    const who = o.team
+        ? { pid: process.pid, agent: "main", team: o.team }
+        : { pid: process.pid, agent: "main", ...(cfg.orchestrate && { ownProcess: false }) };
     // Every task starts with the board: who else is changing what right now (it changes between turns).
     const board = boardSummary(session.root, who);
     const first = !session.messages.some((m) => m.role === "user"); // rules once per conversation, like the notes
     addTask(session, o.task, [first && projectRules(session.root), memoryContext(session.root), board].filter(Boolean).join("\n\n"));
     const tools = cfg.orchestrate
-        ? [...WORKER_TOOLS, createRunPlan({ client: o.client, model: o.model, main: session, maxIterations: cfg.maxIterations, compactAt: cfg.compactAt, emit: o.onEvent, inbox: o.inbox, background: o.background })]
+        ? [...WORKER_TOOLS, createRunPlan({ client: o.client, model: o.model, main: session, team: o.team, maxIterations: cfg.maxIterations, compactAt: cfg.compactAt, emit: o.onEvent, inbox: o.inbox, background: o.background })]
         : WORKER_TOOLS;
     await runAgent({
         client: o.client, model: o.model, session, tools, gate: o.gate, signal: o.signal, who, inbox: () => o.inbox?.("main") ?? [],

@@ -14,7 +14,7 @@ export const PRESETS = {
     anthropic: { baseURL: "https://api.anthropic.com/v1/", keyEnv: "ANTHROPIC_API_KEY", needsKey: true },
     deepseek: { baseURL: "https://api.deepseek.com", keyEnv: "DEEPSEEK_API_KEY", needsKey: true },
 };
-const DEFAULTS = { model: "ollama:qwen2.5-coder:14b", maxIterations: 0, permissionMode: "ask", compactAt: 90_000, orchestrate: true, providers: {} };
+const DEFAULTS = { model: "ollama:qwen2.5-coder:14b", maxIterations: 0, permissionMode: "ask", compactAt: 90_000, orchestrate: true, providers: {}, models: [] };
 function readJson(file, fallback) {
     if (!existsSync(file))
         return fallback;
@@ -38,6 +38,36 @@ export const loadConfig = () => {
     return c.maxIterations === 25 ? { ...c, maxIterations: 0 } : c;
 };
 export const saveConfig = (c) => writeJson(CONFIG, c);
+const MAX_SAVED = 12;
+// The active model first, then the others picked before. Older config files have no list: the active one is it.
+export const savedModels = (c) => [...new Set([c.model, ...(Array.isArray(c.models) ? c.models : [])])].filter(Boolean);
+export function rememberModel(c, spec) {
+    c.models = [spec, ...savedModels(c).filter((m) => m !== spec)].slice(0, MAX_SAVED);
+}
+// The last model list each provider returned: lets /model complete ids without a network call. Not secret.
+const MODEL_CACHE = join(HOME, "models-cache.json");
+export const cachedModels = (provider) => {
+    try {
+        return readJson(MODEL_CACHE, {})[provider] ?? [];
+    }
+    catch {
+        return []; // a broken cache only costs completions
+    }
+};
+export function cacheModels(provider, ids) {
+    let all = {};
+    try {
+        all = readJson(MODEL_CACHE, {});
+    }
+    catch { }
+    all[provider] = ids;
+    writeJson(MODEL_CACHE, all);
+}
+/** Can this provider be called now (key saved, in the environment, or none needed)? */
+export function providerReady(c, name) {
+    const p = allProviders(c)[name];
+    return !!p && (!p.needsKey || name in loadAuth() || !!(p.keyEnv && process.env[p.keyEnv]));
+}
 const loadAuth = () => readJson(AUTH, {});
 export function setKey(provider, key) {
     const auth = loadAuth();

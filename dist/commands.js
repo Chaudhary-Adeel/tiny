@@ -1,11 +1,11 @@
 // User commands, shared by the CLI (`tiny login x`) and the TUI (`/login x`).
 import { MODES } from "./safety/permissions.js";
-import { allProviders, clientFor, hasStoredKey, loadConfig, PRESETS, saveConfig, setKey, splitModel } from "./config.js";
+import { allProviders, cachedModels, cacheModels, clientFor, hasStoredKey, loadConfig, PRESETS, providerReady, rememberModel, saveConfig, savedModels, setKey, splitModel } from "./config.js";
 // [section, [command, what it does][]]. Commands are written without a prefix; help() adds "/" or "tiny ".
 const SECTIONS = [
     ["Models", [
-            ["model [provider:model]", "Show or switch the active model"],
-            ["models [provider]", "List a provider's models and test the connection"],
+            ["model [provider:model]", "Show or switch the model (saved models first in the completions)"],
+            ["models [provider]", "Your saved models and every signed-in provider's models; one provider: its full list"],
             ["providers", "Show every provider and its sign-in status"],
         ]],
     ["Accounts", [
@@ -18,11 +18,21 @@ const SECTIONS = [
     ["Safety", [["mode [ask|auto|deny]", "How actions outside the project are handled"]], "ask: confirm each one   auto: allow without asking   deny: always refuse"],
 ];
 const SESSION = {
-    tui: [["/clear", "Start a new conversation"], ["/cd <folder>", "Work in another folder (new conversation)"], ["/help", "Show this list"], ["/quit", "Exit  (or Ctrl+C)"], ["Esc", "Stop the running agent"]],
+    tui: [
+        ["/new [task]", "Open a new task tab (and start the task)   Ctrl+N"],
+        ["/tasks", "Every task: status, folder, model; open, stop or close   Ctrl+O"],
+        ["/tab <n>", "Switch to task n   Alt+1..9, Alt+←/→"],
+        ["/close [n]", "Close a task tab (stops it if it runs)"],
+        ["/clear", "Start a new conversation in this tab"],
+        ["/cd <folder>", "Work in another folder (new conversation in this tab)"],
+        ["/help", "Show this list"],
+        ["/quit", "Exit  (or Ctrl+C)"],
+        ["Esc", "Stop this tab's agent (other tabs keep running)"],
+    ],
     cli: [["tiny", "Open the interactive app"], ['tiny run "<task>" [--auto]', "Run one task without the app"], ["tiny help", "Show this list"]],
 };
 // Every command word the app understands, for catching typos like "help/" or "/hlep".
-export const COMMAND_NAMES = [...new Set([...SECTIONS.flatMap(([, rows]) => rows.map(([c]) => c.split(" ")[0])), "help", "clear", "cd", "quit", "exit"])];
+export const COMMAND_NAMES = [...new Set([...SECTIONS.flatMap(([, rows]) => rows.map(([c]) => c.split(" ")[0])), "help", "clear", "cd", "quit", "exit", "new", "tasks", "tab", "close"])];
 const distance = (a, b) => {
     const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
     for (let j = 1; j <= b.length; j++)
@@ -49,7 +59,7 @@ export function asCommand(input) {
         return `${word.toLowerCase()}${rest ? " " + rest : ""}`;
     return line.startsWith("/") ? line.slice(1) : null;
 }
-export function completions(line, providers) {
+export function completions(line, providers, saved = [], cached = () => []) {
     const m = /^\/(\S*)(?:\s+(\S*))?$/.exec(line);
     if (!m)
         return [];
@@ -62,9 +72,15 @@ export function completions(line, providers) {
             .map(([usage, d]) => ({ value: `/${usage.split(" ")[0]}${usage.includes(" ") ? " " : ""}`, hint: `/${usage.padEnd(width)}   ${d}` }))
             .filter((c) => c.value.trim() !== line); // typed in full: nothing left to offer
     }
-    const args = {
-        model: providers.map((p) => `${p}:`), models: providers, login: providers, logout: providers, mode: MODES, agents: ["on", "off"],
-    };
+    if (word === "model") {
+        const provider = /^([^:]+):/.exec(arg)?.[1];
+        const ids = provider && providers.includes(provider) ? cached(provider).map((id) => `${provider}:${id}`) : [];
+        const options = [...new Set([...saved, ...(provider ? ids : providers.map((p) => `${p}:`))])];
+        return options
+            .filter((a) => a.toLowerCase().startsWith(arg.toLowerCase()) && a !== arg)
+            .map((a) => ({ value: `/model ${a}`, hint: saved.includes(a) ? `${a}${a === saved[0] ? "   (active)" : "   (saved)"}` : a }));
+    }
+    const args = { models: providers, login: providers, logout: providers, mode: MODES, agents: ["on", "off"], tab: [] };
     return (args[word] ?? []).filter((a) => a.startsWith(arg) && a !== arg).map((a) => ({ value: `/${word} ${a}`, hint: a }));
 }
 export function suggest(word) {
@@ -79,15 +95,69 @@ export function help(where) {
         .map(([title, rows, note]) => [title, ...rows.map(([c, d]) => `  ${c.padEnd(width)}${d}`), ...(note ? [`  ${" ".repeat(width)}${note}`] : [])].join("\n"))
         .join("\n\n");
 }
-async function ping(provider) {
+// A provider's model ids, or why it could not be asked. Never hangs the app; a success refreshes the completion cache.
+async function listModels(provider, timeout = 10_000) {
     try {
-        const list = await clientFor(loadConfig(), provider, { timeout: 10_000, maxRetries: 0 }).models.list(); // never hang the app
-        const ids = list.data.map((m) => m.id);
-        return `✓ ${provider} reachable, ${ids.length} model(s)${ids.length ? `: ${ids.slice(0, 8).join(", ")}${ids.length > 8 ? ", ..." : ""}` : ""}`;
+        const list = await clientFor(loadConfig(), provider, { timeout, maxRetries: 0 }).models.list();
+        const ids = list.data.map((m) => m.id).sort((a, b) => a.localeCompare(b));
+        cacheModels(provider, ids);
+        return { ids };
     }
     catch (e) {
-        return `✗ ${provider} not reachable at ${allProviders(loadConfig())[provider]?.baseURL}: ${e instanceof Error ? e.message : String(e)} (is the server running? is the key right?)`;
+        return { error: e instanceof Error ? e.message.split("\n")[0] : String(e) };
     }
+}
+async function ping(provider) {
+    const r = await listModels(provider);
+    if ("error" in r)
+        return `✗ ${provider} not reachable at ${allProviders(loadConfig())[provider]?.baseURL}: ${r.error} (is the server running? is the key right?)`;
+    return `✓ ${provider} reachable, ${r.ids.length} model(s)${r.ids.length ? `. See them: models ${provider}` : ""}`;
+}
+const mark = (spec, saved) => (spec === saved[0] ? "● " : saved.includes(spec) ? "◦ " : "  ");
+function savedBlock(cfg) {
+    const saved = savedModels(cfg);
+    return ["Saved models   (● active  ◦ saved; switch with: model <provider:model>)", ...saved.map((m) => {
+            let provider = "";
+            try {
+                provider = splitModel(m).provider;
+            }
+            catch { }
+            const state = !allProviders(cfg)[provider] ? "  (provider removed)" : providerReady(cfg, provider) ? "" : "  (not logged in)";
+            return `  ${mark(m, saved)}${m}${state}`;
+        })].join("\n");
+}
+// One provider, every model it serves. Long lists in columns, so a hundred ids still fit on a screen.
+async function providerModels(cfg, provider, width) {
+    const r = await listModels(provider);
+    if ("error" in r)
+        return `✗ ${provider} not reachable at ${allProviders(cfg)[provider]?.baseURL}: ${r.error}`;
+    const saved = savedModels(cfg);
+    const cells = r.ids.map((id) => `${mark(`${provider}:${id}`, saved)}${id}`);
+    const col = Math.min(48, Math.max(...cells.map((c) => c.length), 10) + 2);
+    const per = Math.max(1, Math.floor((width - 2) / col));
+    const rows = [];
+    for (let i = 0; i < cells.length; i += per)
+        rows.push(`  ${cells.slice(i, i + per).map((c) => (c.length >= col ? c.slice(0, col - 2) + "… " : c.padEnd(col))).join("").trimEnd()}`);
+    return [`✓ ${provider}: ${r.ids.length} model(s)   (use one: model ${provider}:<id>)`, ...rows].join("\n");
+}
+// Every provider you can use right now, asked at the same time; the others in one line.
+async function allModels(cfg) {
+    const providers = Object.keys(allProviders(cfg));
+    const ready = providers.filter((p) => providerReady(cfg, p));
+    const saved = savedModels(cfg);
+    const results = await Promise.all(ready.map(async (p) => [p, await listModels(p, 6_000)]));
+    const SHOW = 12;
+    const blocks = results.map(([p, r]) => {
+        if ("error" in r)
+            return /connection error|ECONNREFUSED|fetch failed/i.test(r.error) ? `✗ ${p}   not running at ${allProviders(cfg)[p].baseURL}` : `✗ ${p}   not reachable: ${r.error.slice(0, 100)}`;
+        if (!r.ids.length)
+            return `✓ ${p}   reachable, no models (pull or load one first)`;
+        // The ones you use first, then the rest alphabetically.
+        const ids = [...r.ids.filter((id) => saved.includes(`${p}:${id}`)), ...r.ids.filter((id) => !saved.includes(`${p}:${id}`))];
+        return [`✓ ${p}   ${r.ids.length} model(s)`, ...ids.slice(0, SHOW).map((id) => `    ${mark(`${p}:${id}`, saved)}${p}:${id}`), ...(ids.length > SHOW ? [`    … ${ids.length - SHOW} more: models ${p}`] : [])].join("\n");
+    });
+    const rest = providers.filter((p) => !ready.includes(p));
+    return [savedBlock(cfg), ...blocks, rest.length ? `Not signed in: ${rest.join(", ")}   (login <provider>)` : ""].filter(Boolean).join("\n\n");
 }
 // Bad input comes back as a message, never as a thrown error.
 export async function runCommand(line, askSecret, where = "cli", root = process.env.TINY_ROOT ?? process.cwd()) {
@@ -166,17 +236,25 @@ async function dispatch(line, askSecret, where, root) {
                 return `${n.padEnd(12)} ${p.baseURL.padEnd(34)} ${key}${PRESETS[n] ? "" : "  (custom)"}`;
             })
                 .join("\n");
-        case "models":
-            return ping(args[0] ?? splitModel(cfg.model).provider);
+        case "models": {
+            if (!args[0])
+                return allModels(cfg);
+            if (!providers[args[0]])
+                return `Unknown provider "${args[0]}". Known: ${Object.keys(providers).join(", ")}`;
+            return providerModels(cfg, args[0], process.stdout.columns || 100);
+        }
         case "model": {
             if (!args[0])
-                return `Current model: ${cfg.model}`;
+                return `Current model: ${cfg.model}\n\n${savedBlock(cfg)}`;
             const { provider } = splitModel(args[0]);
             if (!providers[provider])
                 return `Unknown provider "${provider}". Known: ${Object.keys(providers).join(", ")}`;
             cfg.model = args[0];
+            rememberModel(cfg, cfg.model);
             saveConfig(cfg);
-            return `Model set to ${cfg.model}`;
+            const known = cachedModels(provider);
+            const hint = known.length && !known.includes(splitModel(args[0]).model) ? `\nNote: ${provider} did not list "${splitModel(args[0]).model}" last time (models ${provider} shows its list).` : "";
+            return `Model set to ${cfg.model}${hint}`;
         }
         case "agents": {
             if (!args[0])

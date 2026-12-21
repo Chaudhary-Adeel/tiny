@@ -136,6 +136,7 @@ export function Editor({ value, onChange, onSubmit, placeholder = "", mask, root
       return onSubmit(full);
     }
     if (input === "\n") return insert("\n"); // Ctrl+J
+    if (key.meta && (/^[0-9]$/.test(input) || key.leftArrow || key.rightArrow)) return; // Alt+1..9, Alt+←/→: the app switches tasks
     if (key.upArrow || key.downArrow) {
       const to = moveLine(v, c, key.upArrow ? -1 : 1);
       if (to !== null) edit(v, to);

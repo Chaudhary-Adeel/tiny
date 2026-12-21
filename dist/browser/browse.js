@@ -5,7 +5,7 @@
 import { existsSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { isInside } from "../safety/analyze.js";
+import { fileUrlPath, isInside } from "../safety/analyze.js";
 import { truncate } from "../tools/types.js";
 export function parseBrowse(argv) {
     const [url, ...rest] = argv;
@@ -107,6 +107,5 @@ export async function browse(root, argv) {
 function allowedUrl(root, url) {
     if (!url.startsWith("file:"))
         return true;
-    const p = decodeURIComponent(new URL(url).pathname).replace(/^\/([a-zA-Z]:)/, "$1");
-    return isInside(root, p);
+    return isInside(root, fileUrlPath(new URL(url).pathname));
 }
