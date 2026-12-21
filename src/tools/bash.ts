@@ -10,7 +10,7 @@ import { SHELL } from "./shell.ts";
 import { truncate, type Tool, type ToolCtx } from "./types.ts";
 
 const sq = (p: string) => `'${p.replace(/'/g, SHELL.name === "bash" ? `'\\''` : "''")}'`; // quote for the shell, even o'neil
-const CLI = sq(fileURLToPath(new URL("../cli.ts", import.meta.url)));
+const CLI = sq(fileURLToPath(new URL(`../cli.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url))); // src/ when run from source, dist/ when installed
 const NODE = sq(process.execPath);
 
 // A few `tiny` commands inside the agent's shell, with no extra tool schema. Only these:

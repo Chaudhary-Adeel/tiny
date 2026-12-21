@@ -1,10 +1,16 @@
 # tiny-harness
 
-A minimal, model-agnostic coding agent harness, built so that small open models do good work.
-By Muhammad Adeel.
+**A minimal, model-agnostic coding agent for the terminal, built so that small open models do good work.**
+
+[![Node.js](https://img.shields.io/badge/node-%E2%89%A522.18-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
+
+tiny-harness runs a coding agent against any OpenAI-compatible model: a local Ollama or LM Studio model, or a hosted
+one (OpenRouter, OpenAI, Anthropic, DeepSeek). The harness does the work a weak model gets wrong: it checks every
+edit, makes the agent verify its changes, stops loops, and keeps the prompt small and cache-friendly.
 
 ```
-[0_0] tiny-harness · v0.1.0 · Muhammad Adeel (https://github.com/chaudhary-adeel/tiny-harness)
+[0_0] tiny-harness · v0.1.0 · Muhammad Adeel (https://github.com/Chaudhary-Adeel/tiny)
 
  › make greet say Hello
    ✓ bash  tiny map  2 lines
@@ -23,25 +29,176 @@ By Muhammad Adeel.
  my-app · gemma:chat_model · ask                         13.7k tokens · 74% cached
 ```
 
-Full-screen app: answers render as markdown, each tool call is one line (details only on failure),
-the mouse wheel or PgUp/PgDn scrolls, Esc stops the agent. To select text with the mouse hold Shift while dragging
-(the app reports the wheel to itself, as full-screen terminal apps do).
+## Contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+- [How it works](#how-it-works)
+- [Security and permissions](#security-and-permissions)
+- [Development](#development)
+- [License](#license)
+
+## Features
+
+- **Two tools only:** `bash` and `edit`, so the schema is small and a weak model has few ways to go wrong.
+- **Guards in code, not in the prompt:** syntax check on every edit, a verify gate, a done gate, a trim pass, a doom-loop guard and stuck detection.
+- **Token-saving by design:** a static, cacheable prompt, deduplicated output, outlines instead of huge files, saved long output and compaction.
+- **Long runs:** no step limit, retries with backoff, background commands for servers and builds.
+- **Orchestrator and subagents:** plans split into parallel steps (`solo`, `pair`, `vote`), with file claims so agents never edit the same file.
+- **Shared project memory:** notes and plan status that every agent and every later session can read.
+- **Permission gate:** actions outside the project, dangerous or opaque commands need your approval.
+- **Any OpenAI-compatible provider:** local or hosted, switch with one command.
+
+## Requirements
+
+| Needed | Notes |
+|---|---|
+| [Node.js](https://nodejs.org) 22.18 or newer | `node --version` to check. npm 10 or newer comes with it. |
+| git | To install from GitHub or GitLab, and for the agent's own git commands. On Windows, [Git for Windows](https://git-scm.com/download/win): the agent runs in its Git Bash. |
+| A model | Local: [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai). Hosted: an API key for OpenRouter, OpenAI, Anthropic or DeepSeek. |
+| Chrome or Edge (optional) | Only for `tiny browse`; the installed browser is used, nothing is downloaded. |
+
+## Installation
+
+Pick one way. Every way puts a `tiny` command on your `PATH`; check with `tiny help`.
+
+### From GitHub with npm
+
+```sh
+npm install -g --install-links --allow-scripts=tiny-harness github:Chaudhary-Adeel/tiny
+```
+
+- `--install-links` makes npm copy the package into its global folder. Without it, a global install from git can
+  leave `tiny` pointing at a temporary folder that npm has already deleted.
+- `--allow-scripts=tiny-harness` lets the package build itself (`prepare` compiles the TypeScript to `dist/`).
+  npm 11 blocks install scripts in global installs unless you allow them; npm 10 ignores the flag.
+- A branch or tag: add `#<name>`, for example `github:Chaudhary-Adeel/tiny#v0.1.0`.
+- A private repository: use SSH (your SSH key must be added to GitHub):
+
+  ```sh
+  npm install -g --install-links --allow-scripts=tiny-harness git+ssh://git@github.com/Chaudhary-Adeel/tiny.git
+  ```
+
+### From GitLab with npm
+
+The same command works with a GitLab repository. Replace `<namespace>` with your GitLab user or group:
+
+```sh
+# gitlab.com, public repository
+npm install -g --install-links --allow-scripts=tiny-harness gitlab:<namespace>/tiny
+
+# the same, as a full URL (also for a self-hosted GitLab)
+npm install -g --install-links --allow-scripts=tiny-harness git+https://gitlab.com/<namespace>/tiny.git
+
+# private repository: SSH, with your SSH key added to GitLab
+npm install -g --install-links --allow-scripts=tiny-harness git+ssh://git@gitlab.com/<namespace>/tiny.git
+```
+
+For a branch or tag, add `#<name>` at the end. Prefer SSH for private repositories: a token written into an HTTPS URL
+stays in your shell history.
+
+### From the GitLab package registry
+
+Publishing to GitLab's npm registry gives a ready-built package: no git, no build step and no extra flags when you
+install it.
+
+**Publish (once per version).** GitLab installs from the instance endpoint only for scoped names, so give the
+package your namespace as its scope, then set the registry and a token in an `.npmrc` file next to `package.json`
+(never commit the token itself):
+
+```sh
+npm pkg set name=@<namespace>/tiny-harness
+```
+
+```ini
+# .npmrc
+@<namespace>:registry=https://gitlab.com/api/v4/projects/<project_id>/packages/npm/
+//gitlab.com/api/v4/projects/<project_id>/packages/npm/:_authToken=${GITLAB_TOKEN}
+```
+
+```sh
+GITLAB_TOKEN=<token with api scope> npm publish
+```
+
+`<project_id>` is on the project's overview page in GitLab. For a self-hosted GitLab, use its domain instead of
+`gitlab.com`.
+
+**Install.**
+
+```sh
+npm config set @<namespace>:registry https://gitlab.com/api/v4/packages/npm/
+# private project only: a token with read_api (or read_package_registry) scope
+npm config set -- //gitlab.com/api/v4/packages/npm/:_authToken <token>
+npm install -g @<namespace>/tiny-harness
+```
+
+### From npmjs.com
+
+Once a version is published to the public npm registry (`npm publish`), installing is one command with no flags:
+
+```sh
+npm install -g tiny-harness
+```
+
+### From source (for development)
+
+```sh
+git clone https://github.com/Chaudhary-Adeel/tiny.git
+cd tiny
+npm install          # also builds dist/
+npm link             # puts `tiny` on your PATH, pointing at this folder
+```
+
+From a clone you can also run the TypeScript directly, with no build: `npm start` (`node src/cli.ts`).
+
+### With Docker
+
+The container can reach only the project you mount. See [Run in a container](#run-in-a-container).
+
+```sh
+docker build -t tiny-harness .
+```
+
+### Update and uninstall
+
+- **Update:** run the same install command again (add `#<tag>` for a specific version).
+- **Uninstall:** `npm uninstall -g tiny-harness` (or `@<namespace>/tiny-harness`). Config, keys and per-project
+  memory stay in `~/.tiny-harness`; delete that folder to remove them too.
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `tiny: command not found` right after a git install | The install was made without `--install-links`. Uninstall and install again with it. |
+| `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` | An old version without the build step is installed. Install again with one of the commands above. |
+| `npm warn install-scripts` and `tiny` fails | npm 11 blocked the build. Add `--allow-scripts=tiny-harness`. |
+| `tiny` is not found on Windows | Make sure npm's global folder (`npm prefix -g`) is on your `PATH`, then open a new terminal. |
 
 ## Quick start
 
-Requires Node 22.18+ (runs TypeScript directly, no build step).
-
 ```sh
-npm install
-npm link                       # puts `tiny` on your PATH
+ollama pull qwen2.5-coder:14b          # or any model your machine can run
 tiny model ollama:qwen2.5-coder:14b
-tiny                           # open the app in your project folder
+cd path/to/your/project
+tiny                                   # opens the app in this folder
 ```
 
 Hosted models: `tiny login openrouter`, then `tiny model openrouter:<model-id>`.
 Any OpenAI-compatible server: `tiny connect mybox http://host:8000/v1 [--key]`.
+Built-in providers: `ollama`, `lmstudio` (no key), `openrouter`, `openai`, `anthropic`, `deepseek`.
 
-## Commands
+One task without the app: `tiny run "add a --verbose flag" --auto`.
+
+## Usage
+
+Full-screen app: answers render as markdown, each tool call is one line (details only on failure),
+the mouse wheel or PgUp/PgDn scrolls, Esc stops the agent. To select text with the mouse hold Shift while dragging
+(the app reports the wheel to itself, as full-screen terminal apps do).
+
+### Commands
 
 `tiny help` in a terminal, `/help` in the app.
 
@@ -62,7 +219,26 @@ first: from outside, every command needs a permission and the project's memory g
 
 Built-in providers: `ollama`, `lmstudio` (no key), `openrouter`, `openai`, `anthropic`, `deepseek`.
 
-## How it keeps a weak model on track
+### Agent-only commands
+
+Inside the agent's shell only (`tiny help` does not list them): `tiny map`, `tiny find`, `tiny note`, `tiny notes`,
+`tiny browse`, `tiny who`, `tiny msg`.
+
+### Browser
+
+`tiny browse <url|file> [--fill "sel=value"] [--click sel] [--wait ms|sel] [--shot file.png] [--text sel]`, inside the
+agent's shell. One scripted visit per call; prints status, title, visible text, console errors and failed requests.
+Uses the installed Edge or Chrome through `playwright-core`: no browser download.
+
+### Images
+
+Name an image file in a task (`the layout in shot.png is broken`) and it goes to the model with the text; so do
+screenshots from `tiny browse --shot`. Only files inside the project, up to 5 MB (png, jpg, gif, webp). A model without
+vision rejects them once; the harness then continues with text only.
+
+## How it works
+
+### How it keeps a weak model on track
 
 | Mechanism | Where | What it does |
 |---|---|---|
@@ -80,7 +256,7 @@ Built-in providers: `ollama`, `lmstudio` (no key), `openrouter`, `openai`, `anth
 | Project instructions | `memory/notes.ts` | The nearest `AGENTS.md` (or `CLAUDE.md`), up to the git root, goes into the first task message (max 4,000 chars), not the system prompt: the cached prefix stays the same. |
 | Working rules | `core/prompt.ts` | Think first, simplicity, surgical changes, verify, reuse before writing. |
 
-## Agents: an orchestrator and subagents
+### Agents: an orchestrator and subagents
 
 With `agents on` (the default) the main agent has `bash`, `edit` and `run_plan`. Small or sequential work (a fix, a
 release, a feature in a few files) it does itself: a subagent would only read the project again. Work that splits into
@@ -104,13 +280,13 @@ current action. **↑/↓ and Enter** switch the screen to that agent's own live
 Whatever you type while agents work is delivered to the agent on screen before its next step (to main otherwise).
 Every finished step leaves a handoff note; `STATUS.md` tracks the plan. `agents off` gives one agent with `bash` and `edit`.
 
-## Shared memory
+### Shared memory
 
 Per project, outside the project: `~/.tiny-harness/projects/<name>-<hash>/`.
 `STATUS.md` (written by the harness) and `notes/INDEX.md` (one line per note) are given to every agent at the start
 of a task; full notes are read on demand with `tiny notes <name>`. Agents add notes with `tiny note "<title>" <text>`.
 
-## Several agents in one project
+### Several agents in one project
 
 Parallel subagents and several `tiny` sessions in the same folder share a board (outside the project):
 - **Claims.** An agent that edits a file holds it until its run ends. Another agent that tries to edit it gets
@@ -122,75 +298,14 @@ Parallel subagents and several `tiny` sessions in the same folder share a board 
 Claims are taken atomically (create-only files), so two agents cannot both win the same file.
 Limit: files changed through bash (scripts, generators) are logged at the end of a run but not claimed.
 
-## Agent-only commands
-
-Inside the agent's shell only (`tiny help` does not list them): `tiny map`, `tiny find`, `tiny note`, `tiny notes`,
-`tiny browse`, `tiny who`, `tiny msg`.
-
-## Browser
-
-`tiny browse <url|file> [--fill "sel=value"] [--click sel] [--wait ms|sel] [--shot file.png] [--text sel]`, inside the
-agent's shell. One scripted visit per call; prints status, title, visible text, console errors and failed requests.
-Uses the installed Edge or Chrome through `playwright-core`: no browser download.
-
-## Images
-
-Name an image file in a task (`the layout in shot.png is broken`) and it goes to the model with the text; so do
-screenshots from `tiny browse --shot`. Only files inside the project, up to 5 MB (png, jpg, gif, webp). A model without
-vision rejects them once; the harness then continues with text only.
-
-## Turning helpers off
-
-For evals: `TINY_OFF=fuzzy,syntax,done,outfile,rules` turns those helpers off, so each one can be measured against
-the same tasks.
-
-## Grammar-constrained repair
+### Grammar-constrained repair
 
 If a tool call's JSON is malformed, the same turn is requested again with that tool forced (`tool_choice`).
 Servers with guided decoding (vLLM, llama.cpp, OpenAI) then produce arguments that match the tool's schema.
 Where forcing is not allowed (DeepSeek and others in thinking mode), the model gets the JSON error as the tool result
 and sends the call again.
 
-## Evals
-
-`npm run eval [-- <filter>] [-- --solo]` (a developer tool, not a user command) runs `evals/*`: fixed tasks (fix a bug, implement from tests, find a fact among decoys,
-a question about a function that does not exist, a multi-file rename, a browser task, a bug deep in a 2,000-line file) and long-run tasks: `many-files` (nine files,
-one change across all of them), `plan-deps` (a module built on another), `release` (bump the version everywhere, CHANGELOG, commit) and `resume` (two fresh sessions:
-the second knows only what the first left in the project notes). A task may set `prompts` instead of `prompt`
-(one fresh session each). Compaction itself is covered by the unit tests. Each has a machine check; the agent's last reply is checked for the question tasks. The summary reports tokens per pass. Results are kept in `~/.tiny-harness/evals/history.jsonl`
-and every run is compared with the last one for the same model and mode. `test/evals.test.ts` makes sure every
-check fails without work and rejects hallucinated answers.
-
-## Permissions
-
-The agent works inside the folder you start it in. An action needs permission when it:
-- touches a path outside the project (`../x`, `/etc`, `~`, `$HOME`, `C:\…`, also for `edit`),
-- looks dangerous (`rm -rf`, `git push`, `sudo`, `curl | sh`, `npm publish`, …),
-- hides its target (`node -e`, `python -c`, `bash -c`, `eval`, `powershell`).
-
-| Mode | Behaviour |
-|---|---|
-| `ask` (app default) | Prompt each time: `y` once, `a` always for this session (covers the folder and everything under it), `n` deny. |
-| `auto` | Allow without asking; each such action is still shown. |
-| `deny` (`tiny run` default) | Refuse; the agent is told to stay inside the project. `tiny run --auto` switches to auto. |
-
-The agent cannot widen its own permissions: inside its shell `tiny` runs only the agent commands (any other
-`tiny` call is refused there), and the app keeps the mode in memory, so only your own `/mode` changes it.
-Its shell has no stdin, and Esc or a timeout kills the whole process tree, so a stuck command cannot hang the app.
-
-**Limit:** this is analysis of the command text, not an OS sandbox. A command can still reach outside through
-variables or generated paths. For untrusted or unattended work, run it in a container, where only the project is reachable:
-
-```sh
-docker build -t tiny-harness .
-docker run -it --rm -v "$PWD:/work/$(basename "$PWD")" -w "/work/$(basename "$PWD")" \
-  -v "$HOME/.tiny-harness:/root/.tiny-harness" tiny-harness            # add: run "<task>" --auto
-```
-
-Each project is mounted under its own name, so its notes and memory stay its own. A model server on your machine
-is `host.docker.internal` from inside: `tiny connect host http://host.docker.internal:11434/v1`. No browser in the image.
-
-## Saving tokens
+### Saving tokens
 
 | Technique | Effect |
 |---|---|
@@ -208,7 +323,62 @@ is `host.docker.internal` from inside: `tiny connect host http://host.docker.int
 Prompt caching depends on the provider: the footer's cached share shows whether it works. Anthropic's OpenAI-compatible
 endpoint may not cache; if the share stays at 0 %, use a provider or server that does.
 
-## Files
+## Security and permissions
+
+The agent works inside the folder you start it in. An action needs permission when it:
+- touches a path outside the project (`../x`, `/etc`, `~`, `$HOME`, `C:\…`, also for `edit`),
+- looks dangerous (`rm -rf`, `git push`, `sudo`, `curl | sh`, `npm publish`, …),
+- hides its target (`node -e`, `python -c`, `bash -c`, `eval`, `powershell`).
+
+| Mode | Behaviour |
+|---|---|
+| `ask` (app default) | Prompt each time: `y` once, `a` always for this session (covers the folder and everything under it), `n` deny. |
+| `auto` | Allow without asking; each such action is still shown. |
+| `deny` (`tiny run` default) | Refuse; the agent is told to stay inside the project. `tiny run --auto` switches to auto. |
+
+The agent cannot widen its own permissions: inside its shell `tiny` runs only the agent commands (any other
+`tiny` call is refused there), and the app keeps the mode in memory, so only your own `/mode` changes it.
+Its shell has no stdin, and Esc or a timeout kills the whole process tree, so a stuck command cannot hang the app.
+
+### Run in a container
+
+**Limit:** this is analysis of the command text, not an OS sandbox. A command can still reach outside through
+variables or generated paths. For untrusted or unattended work, run it in a container, where only the project is reachable:
+
+```sh
+docker build -t tiny-harness .
+docker run -it --rm -v "$PWD:/work/$(basename "$PWD")" -w "/work/$(basename "$PWD")" \
+  -v "$HOME/.tiny-harness:/root/.tiny-harness" tiny-harness            # add: run "<task>" --auto
+```
+
+Each project is mounted under its own name, so its notes and memory stay its own. A model server on your machine
+is `host.docker.internal` from inside: `tiny connect host http://host.docker.internal:11434/v1`. No browser in the image.
+
+## Development
+
+```sh
+npm test          # offline, no network
+npm run eval      # the eval suite against the configured model
+npm run typecheck # strict type check, no output
+npm run build     # compile src/ to dist/ (also runs on npm install)
+```
+
+### Evals
+
+`npm run eval [-- <filter>] [-- --solo]` (a developer tool, not a user command) runs `evals/*`: fixed tasks (fix a bug, implement from tests, find a fact among decoys,
+a question about a function that does not exist, a multi-file rename, a browser task, a bug deep in a 2,000-line file) and long-run tasks: `many-files` (nine files,
+one change across all of them), `plan-deps` (a module built on another), `release` (bump the version everywhere, CHANGELOG, commit) and `resume` (two fresh sessions:
+the second knows only what the first left in the project notes). A task may set `prompts` instead of `prompt`
+(one fresh session each). Compaction itself is covered by the unit tests. Each has a machine check; the agent's last reply is checked for the question tasks. The summary reports tokens per pass. Results are kept in `~/.tiny-harness/evals/history.jsonl`
+and every run is compared with the last one for the same model and mode. `test/evals.test.ts` makes sure every
+check fails without work and rejects hallucinated answers.
+
+### Turning helpers off
+
+For evals: `TINY_OFF=fuzzy,syntax,done,outfile,rules` turns those helpers off, so each one can be measured against
+the same tasks.
+
+### Project layout
 
 ```
 src/
@@ -230,16 +400,13 @@ src/
   browser/browse.ts   tiny browse
   eval/               the eval runner (npm run eval) and the reasoning check
   ui/                 full-screen Ink app (tui), input editor, markdown renderer, one-line tool summaries, history
+dist/                 compiled JavaScript (built, not committed)
 evals/                eval tasks: task.json + files/
 test/                 node:test, no network
 ```
 
 Everything tiny-harness stores lives in `~/.tiny-harness` (config, keys, per-project caches), never in your project.
 
-## Develop
+## License
 
-```sh
-npm test          # offline, no network
-npm run eval      # the eval suite against the configured model
-npm run typecheck
-```
+MIT © Muhammad Adeel
