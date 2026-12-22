@@ -173,7 +173,9 @@ export async function runAgent(o: AgentOpts): Promise<void> {
     }
 
     const { text, calls, reasoning } = reply;
-    session.messages.push({
+    // Stopped before the first word, or an empty reply: nothing to keep. Providers (DeepSeek) answer 400 to an empty
+    // assistant message, and it would stay in the history and fail every later request.
+    if (text || reasoning || calls.length) session.messages.push({
       role: "assistant",
       content: text || null,
       // DeepSeek thinking mode with tools rejects a history without it (400). Sent only when the provider gave one.

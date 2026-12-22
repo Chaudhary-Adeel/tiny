@@ -380,3 +380,19 @@ test("mayWrite: looking commands that write through a redirect, tee or -i still 
   for (const c of ["echo x > a.txt", "cat a >> b", "grep x a | tee out.txt", "find . -name '*.tmp' -delete", "sed -i 's/a/b/' f", "npm test"]) assert.ok(mayWrite(c), c);
   for (const c of ["cat a.txt", "ls 2>/dev/null", "grep -rn x src 2>&1", "git status", "tiny map src"]) assert.ok(!mayWrite(c), c);
 });
+
+test("a reply with nothing in it (aborted before the first word, or empty) stays out of the history: DeepSeek answers 400 to it", async () => {
+  for (const abort of [true, false]) {
+    const session = newSession(tempDir("empty"));
+    session.messages.push({ role: "user", content: "go" });
+    const stop = new AbortController();
+    const client = {
+      baseURL: "fake://",
+      chat: { completions: { create: async () => (async function* () { if (abort) stop.abort(); })() } }, // the SDK ends an aborted stream without an error
+    } as never;
+    const events: AgentEvent[] = [];
+    await runAgent({ client, model: "m", session, tools: WORKER_TOOLS, maxIterations: 10, compactAt: 1e9, gate: scriptedGate("deny").gate, signal: stop.signal, onEvent: (e) => events.push(e) });
+    assert.equal((events.at(-1) as Extract<AgentEvent, { type: "done" }>).stoppedBy, abort ? "aborted" : "model");
+    assert.deepEqual(session.messages.map((m) => m.role), ["system", "user"]);
+  }
+});

@@ -141,15 +141,18 @@ export async function runAgent(o) {
             return finish(`Model error from ${o.client.baseURL ?? "provider"} (${o.model}): ${e instanceof Error ? e.message : String(e)}`, "error", iter);
         }
         const { text, calls, reasoning } = reply;
-        session.messages.push({
-            role: "assistant",
-            content: text || null,
-            // DeepSeek thinking mode with tools rejects a history without it (400). Sent only when the provider gave one.
-            ...(reasoning && { reasoning_content: reasoning }),
-            ...(calls.length && {
-                tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args || "{}" } })),
-            }),
-        });
+        // Stopped before the first word, or an empty reply: nothing to keep. Providers (DeepSeek) answer 400 to an empty
+        // assistant message, and it would stay in the history and fail every later request.
+        if (text || reasoning || calls.length)
+            session.messages.push({
+                role: "assistant",
+                content: text || null,
+                // DeepSeek thinking mode with tools rejects a history without it (400). Sent only when the provider gave one.
+                ...(reasoning && { reasoning_content: reasoning }),
+                ...(calls.length && {
+                    tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args || "{}" } })),
+                }),
+            });
         if (!calls.length && o.signal?.aborted)
             return finish("Aborted.", "aborted", iter); // stopped mid-reply: not a finished answer
         if (!calls.length) {
